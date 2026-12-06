@@ -36,6 +36,20 @@ GREETING = {
 }
 
 
+#: An idle guest's registers, as QEMU 11.1.2 prints them.
+REGISTERS = "\r\nCPU#0\r\n PC=00000080600113f8 X00=0\r\nPSTATE=0000000000000049 ---- EL2h\r\n"
+
+
+def answer(request: dict[str, object]) -> object:
+    """What a running, idle guest answers to the queries the testbed reads back."""
+    match request:
+        case {"execute": "query-status"}:
+            return {"status": "running", "running": True, "singlestep": False}
+        case {"execute": "human-monitor-command", "arguments": {"command-line": "info registers"}}:
+            return REGISTERS
+    return {}
+
+
 def send(conn: socket.socket, message: object) -> None:
     conn.sendall(json.dumps(message).encode() + b"\r\n")
 
@@ -53,12 +67,7 @@ def serve(conn: socket.socket) -> None:
             except json.JSONDecodeError:
                 break
             pending = pending.lstrip()[end:]
-            # A running guest's answer to the one query a scenario reads back.
-            reply: dict[str, object] = (
-                {"status": "running", "running": True, "singlestep": False}
-                if request.get("execute") == "query-status"
-                else {}
-            )
+            reply = answer(request)
             send(conn, {"return": reply, **({"id": request["id"]} if "id" in request else {})})
 
 

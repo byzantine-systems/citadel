@@ -42,7 +42,7 @@ from typing import Final, Self
 import structlog
 from qemu.qmp import EventListener, QMPClient
 
-from chryso_testbed import netqueues
+from chryso_testbed import freeze, netqueues
 from chryso_testbed.blkdebug import PLAN, RUNTIME, Plan, SectorError
 from chryso_testbed.console import Console
 
@@ -119,6 +119,14 @@ def drive(profile: Profile, overlay: Path, log: Path | None = None) -> list[str]
 NET_SETTLE: Final = 5.0
 #: Between a snapshot's two readings of the net queues, in seconds.
 NET_REREAD: Final = 0.25
+
+#: How long a frozen guest's examination may take, in seconds, and how long
+#: QEMU has to answer QMP before it counts as stuck itself.
+FREEZE_LIMIT: Final = 60.0
+FREEZE_ANSWER: Final = 5.0
+FREEZE_SAMPLES: Final = 20
+#: Set to also save the guest's RAM (1.5 GiB) into the work directory.
+FREEZE_DUMP: Final = "CHRYSO_FREEZE_DUMP"
 
 #: The board and CPU every machine boots (argv); measurements record them.
 MACHINE: Final = "virt,virtualization=on"
@@ -224,7 +232,14 @@ class Machine:
         error: BaseException | None,
         trace: TracebackType | None,
     ) -> None:
-        await self.power_off()
+        try:
+            # A deadline cut a console wait short, so the guest may be frozen.
+            if isinstance(error, TimeoutError | asyncio.CancelledError) and (
+                waited := self.console.interrupted
+            ):
+                await self._examine(waited)
+        finally:
+            await self.power_off()
 
     async def start(self) -> None:
         self._scratch.mkdir(parents=True, exist_ok=True)
@@ -316,7 +331,7 @@ class Machine:
                 seen_ok = seen_ok or ok
                 try:
                     state = await self.net_state()
-                except Exception as err:  # recorded, not raised: see the docstring
+                except Exception as err:  # recorded, not raised (see the docstring)
                     state = {"error": repr(err)}
                 path = self.workdir / f"net-state-{next(taken)}.json"
                 path.write_text(json.dumps({"line": hit.text, **state}, indent=1, default=str))
@@ -367,6 +382,53 @@ class Machine:
             "sddf_later": await self.sddf_queues(),
             "host_load": os.getloadavg(),
         }
+
+    async def _hmp(self, line: str) -> str:
+        return str(await self.qmp.execute("human-monitor-command", {"command-line": line}))
+
+    async def _examine(self, waited: str) -> None:
+        """Write what the guest is doing to `freeze.json`, one fact at a time,
+        so a read that hangs keeps the ones before it. Never fails a run."""
+        state: dict[str, object] = {"waiting_for": waited, "doing": "qemu-stuck"}
+        path = self.workdir / "freeze.json"
+        try:
+            async with asyncio.timeout(FREEZE_LIMIT):
+                async with asyncio.timeout(FREEZE_ANSWER):
+                    state["status"] = await self.qmp.execute("query-status")
+                await self._freeze_state(state)
+        except Exception as err:  # recorded, not raised: see the docstring
+            state["error"] = repr(err)
+        path.write_text(json.dumps(state, indent=1, default=str))
+        log.info("machine.examined", machine=self.name, doing=state["doing"], report=str(path))
+
+    async def _freeze_state(self, state: dict[str, object]) -> None:
+        state["doing"] = "unknown"
+        samples: list[freeze.Sample] = []
+        for _ in range(FREEZE_SAMPLES):
+            # A running CPU's program counter is stale in QEMU's copy.
+            async with self.paused():
+                samples.append(freeze.sample(await self._hmp("info registers")))
+            await asyncio.sleep(0.02)
+        state["doing"] = freeze.doing(samples)
+        state["samples"] = [f"{s.pc:#x} EL{s.el}" for s in samples]
+        for name, (address, count) in freeze.REGISTERS.items():
+            read = freeze.words(await self._hmp(f"xp /{count}wx {address:#x}"))
+            state[name] = [f"{w:#x}" for w in read]
+        if os.environ.get(FREEZE_DUMP):
+            start, size = freeze.RAM
+            ram = {"val": start, "size": size, "filename": str(self.workdir / "ram.bin")}
+            await self.qmp.execute("pmemsave", ram)
+        # Last, since it types at the guest. The events go to qemu.stderr.
+        printed = len(self.console.raw())
+        await self._trace(on=True)
+        await self.console.send("")
+        await asyncio.sleep(2)
+        await self._trace(on=False)
+        state["answered_a_return"] = len(self.console.raw()) > printed
+
+    async def _trace(self, *, on: bool) -> None:
+        for name in freeze.TRACES:
+            await self.qmp.execute("trace-event-set-state", {"name": name, "enable": on})
 
     async def sddf_queues(self) -> dict[str, dict[str, int]]:
         """Every pinned sDDF net queue's header, read from guest physical

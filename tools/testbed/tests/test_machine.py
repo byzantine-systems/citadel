@@ -6,6 +6,7 @@ import asyncio
 import itertools
 import json
 import os
+import signal
 from collections.abc import Callable, Coroutine
 from pathlib import Path
 
@@ -104,6 +105,46 @@ def test_a_failed_dial_is_snapshotted_before_the_guest_dies(
     state = json.loads((tmp_path / "m" / "net-state-1.json").read_text())
     assert state["line"].startswith("NET_ERR|S0")
     assert "error" not in state
+
+
+def timed_out(profile: Profile, tools: Tools, out: Path, *, stop: bool = False) -> None:
+    """A wait cut short by its own deadline, on a guest that says nothing more."""
+
+    async def scenario() -> None:
+        async with Machine("m", profile, out, tools, ()) as machine:
+            await machine.console.wait("up")
+            if stop:
+                assert machine._proc is not None
+                os.kill(machine._proc.pid, signal.SIGSTOP)
+            async with asyncio.timeout(0.2):
+                await machine.console.wait("never")
+
+    with pytest.raises(TimeoutError):
+        asyncio.run(asyncio.wait_for(scenario(), 30))
+
+
+def test_a_guest_that_went_quiet_is_examined(
+    tools: Tools, profile: Profile, tmp_path: Path, script: Callable[..., None]
+) -> None:
+    script(["out", "up\r\n"], ["hang"])
+    timed_out(profile, tools, tmp_path / "m")
+    state = json.loads((tmp_path / "m" / "freeze.json").read_text())
+    assert state["waiting_for"] == "'never'"
+    assert (state["doing"], state["answered_a_return"]) == ("idle", False)
+    assert "error" not in state
+
+
+def test_a_stuck_qemu_is_told_from_a_stuck_guest(
+    tools: Tools,
+    profile: Profile,
+    tmp_path: Path,
+    script: Callable[..., None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("chryso_testbed.machine.FREEZE_ANSWER", 0.3)
+    script(["out", "up\r\n"], ["hang"])
+    timed_out(profile, tools, tmp_path / "m", stop=True)
+    assert json.loads((tmp_path / "m" / "freeze.json").read_text())["doing"] == "qemu-stuck"
 
 
 def test_a_dead_qemu_fails_at_once(profile: Profile, tmp_path: Path) -> None:
