@@ -21,7 +21,10 @@ the outcome is one the model allows (judged), steering's assumed outcome
 is allowed (nominal), and `after` accepts every allowed outcome (closed).
 As invariants: no earlier model of the run has changed (persistent),
 serial and timer are never given up on (kept), no driver is past its
-budget (bounded), and every offer is in `steer.OFFERS` (known).
+budget (bounded), and every offer is in `steer.OFFERS` (known). After every
+read, a file whose last write was reported ok reads back as written, until
+something may have disturbed it (contents). `Contents` keeps that table from
+the outcomes alone, so it does not depend on the model's file charts.
 
 On QEMU the same steps can give another outcome on a rerun, and Hypothesis
 then reports the failing example as flaky, with the first failure attached.
@@ -34,8 +37,20 @@ from collections.abc import Callable
 from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, invariant, precondition, rule
 
-from chryso_testbed.faults import DRIVERS, KEPT, Model, Step
-from chryso_testbed.outcomes import Outcome, render
+from chryso_testbed.faults import (
+    DRIVERS,
+    KEPT,
+    Corrupt,
+    CrashPut,
+    Get,
+    Model,
+    Overwrite,
+    Put,
+    Remove,
+    Rename,
+    Step,
+)
+from chryso_testbed.outcomes import Outcome, Seed, Status, render
 from chryso_testbed.steer import OFFERS, held, nominal, offers
 
 #: A system's choice among the outcomes the model allows: 0 for the nominal
@@ -62,6 +77,53 @@ def offered(name: str, *, aimed: bool = False) -> Callable[[FaultMachine, Step, 
     return precondition(enabled)(rule(step=st.runner().flatmap(steps), pick=PICK)(run))
 
 
+class Contents:
+    """What each file must read as, from reported outcomes alone. A file the
+    table does not name may read as anything, and so may every file once the
+    volume's metadata was corrupted."""
+
+    def __init__(self) -> None:
+        self.known: dict[int, Outcome] = {}
+        self._damaged = False
+
+    def check(self, step: Step, outcome: Outcome) -> None:
+        """An error is not a content, so it never contradicts the table."""
+        if (
+            isinstance(step, Get)
+            and (isinstance(outcome, Seed) or outcome in {Status.ENOENT, Status.DIFFERS})
+            and outcome != self.known.get(step.file, outcome)
+        ):
+            want = render(self.known[step.file])
+            raise AssertionError(f"{step!r} read {render(outcome)}, last known to hold {want}")
+
+    def learn(self, step: Step, outcome: Outcome) -> None:
+        match step, outcome:
+            case Corrupt(region="data", file=f), Status.PRESENT:
+                self.known.pop(f, None)
+            case Corrupt(), Status.PRESENT:
+                self._damaged = True
+            case Put(file=f, seed=s) | Overwrite(file=f, seed=s), Status.OK:
+                self.known[f] = Seed(s)
+            case Remove(file=f), Status.OK:
+                self.known[f] = Status.ENOENT
+            case Rename(src=s, dst=d), Status.OK:
+                if s != d:
+                    moved = self.known.pop(s, None)
+                    self.known.pop(d, None)
+                    if moved is not None:
+                        self.known[d] = moved
+                    self.known[s] = Status.ENOENT
+            case Overwrite() | Remove() | Rename(), Status.ENOENT | Status.EEXIST:
+                pass  # refused, so nothing was written
+            case (Put(file=f) | Overwrite(file=f) | Remove(file=f), _) | (CrashPut(file=f), _):
+                self.known.pop(f, None)
+            case Rename(src=s, dst=d), _:
+                self.known.pop(s, None)
+                self.known.pop(d, None)
+        if self._damaged:
+            self.known.clear()
+
+
 class FaultMachine(RuleBasedStateMachine):
     """Steps drawn from the model after every real outcome, each judged."""
 
@@ -72,6 +134,7 @@ class FaultMachine(RuleBasedStateMachine):
         self.trail: list[tuple[Model, tuple[object, ...]]] = []
         #: The steps executed so far with their outcomes, for the report.
         self.history: list[tuple[Step, Outcome]] = []
+        self.contents = Contents()
         #: A step failed, so the system's state is not the model's.
         self.broken = False
 
@@ -105,11 +168,13 @@ class FaultMachine(RuleBasedStateMachine):
                 wanted = "anything" if allowed.anything else sorted(map(render, allowed.values))
                 n = len(self.history)
                 raise AssertionError(f"step {n} {step!r}: got {render(outcome)}, allowed {wanted}")
+            self.contents.check(step, outcome)
             after = before.after(step, outcome)
         except BaseException:
             self.broken = True
             raise
         self.history.append((step, outcome))
+        self.contents.learn(step, outcome)
         self.seen(step, outcome, before)
         self.begin(after)
 
