@@ -245,11 +245,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1794780396,
-        "narHash": "sha256-rcKzWdnTZ7NCsmy95t2suzXif70eobVb65svPTePOU8=",
+        "lastModified": 1796594946,
+        "narHash": "sha256-Kpom1vMf3cq4Rew9/kW/+WLwZnB2K2AxocAYKzGgzaY=",
         "ref": "chryso",
-        "rev": "2f159160e125362bef37b04564f79b6d777e3609",
-        "revCount": 786,
+        "rev": "e8c00488f976df8d0268453807ad15443203dea6",
+        "revCount": 787,
         "type": "git",
         "url": "https://github.com/byzantine-systems/lionsos"
       },

@@ -77,9 +77,14 @@ fault command.
 The integration test requires the genuine fault and restart records to
 precede `FS_INFLIGHT`, proving the client call receives its answer only after
 the fault rather than completing before the injection command is processed.
+
+A ticker process wakes every 10 ms while the read is held, and
+`FS_INFLIGHT_GAP` reports the longest it waited, in milliseconds. A file
+command must stall only its caller, so the rest of the BEAM keeps ticking.
 """.
 -spec read_during_fault() -> pid().
 read_during_fault() ->
+    Ticker = spawn(fun() -> tick(erlang:monotonic_time(millisecond), 0) end),
     Fault = spawn(fun() ->
         receive
             fault ->
@@ -93,8 +98,25 @@ read_during_fault() ->
     end),
     spawn(fun() ->
         Fault ! fault,
-        chryso_test:emit("FS_INFLIGHT", read_class("/fault-inflight.bin"))
+        chryso_test:emit("FS_INFLIGHT", read_class("/fault-inflight.bin")),
+        Ticker ! {stop, self()},
+        receive
+            {gap, Ticker, Gap} -> chryso_test:emit("FS_INFLIGHT_GAP", Gap)
+        after 5000 -> chryso_test:emit("FS_INFLIGHT_GAP", lost)
+        end
     end).
+
+%% The longest wait between 10 ms ticks, until asked for it.
+-spec tick(integer(), non_neg_integer()) -> ok.
+tick(Last, Longest) ->
+    receive
+        {stop, From} ->
+            From ! {gap, self(), Longest},
+            ok
+    after 10 ->
+        Now = erlang:monotonic_time(millisecond),
+        tick(Now, max(Longest, Now - Last))
+    end.
 
 -doc """
 The class of reading `Path`: `ok`, `error` for an error return, or `'EXIT'`

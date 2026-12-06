@@ -212,8 +212,16 @@ async def blk_fault_in_flight(m: Machine, blk: int, count: int) -> None:
     fault = m.console.search(rf"ROOT\|fault\|child={blk}(?:\||\r?$)", mark)
     if fault is None or fault.start > outcome.start:
         raise m.console.fail("in-flight block client answered before the fault")
+    hit = await m.console.wait(r"FS_INFLIGHT_GAP\|(\d+)\r?$", since=mark)
+    if (gap := int(hit.groups[0] or 0)) >= INFLIGHT_GAP_MS:
+        raise m.console.fail(f"the BEAM stalled {gap} ms while one read waited")
     await read(m, "fault_after_inflight")
     no_debug_restart(m, blk, mark, "block fault used the requested-restart path")
+
+
+#: A file command stalls only its caller. While one read waits out a blk
+#: restart, the rest of the BEAM must keep waking within this bound, in ms.
+INFLIGHT_GAP_MS: Final = 400
 
 
 # --- eth -------------------------------------------------------------------------
