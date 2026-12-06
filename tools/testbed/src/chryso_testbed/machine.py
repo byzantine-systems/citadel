@@ -44,7 +44,7 @@ from qemu.qmp import EventListener, QMPClient
 
 from chryso_testbed import freeze, netqueues
 from chryso_testbed.blkdebug import PLAN, RUNTIME, Plan, SectorError
-from chryso_testbed.console import Console
+from chryso_testbed.console import Console, ScenarioFailure
 
 log = structlog.get_logger(__name__)
 LOAD_ADDRESS: Final = "0x70000000"
@@ -127,6 +127,10 @@ FREEZE_ANSWER: Final = 5.0
 FREEZE_SAMPLES: Final = 20
 #: Set to also save the guest's RAM (1.5 GiB) into the work directory.
 FREEZE_DUMP: Final = "CHRYSO_FREEZE_DUMP"
+#: After a scenario failure, the console is kept until it is quiet this long,
+#: in seconds, or for at most the drain, so the guest's report arrives whole.
+FAILURE_QUIET: Final = 0.3
+FAILURE_DRAIN: Final = 3.0
 
 #: The board and CPU every machine boots (argv); measurements record them.
 MACHINE: Final = "virt,virtualization=on"
@@ -238,6 +242,10 @@ class Machine:
                 waited := self.console.interrupted
             ):
                 await self._examine(waited)
+            # A failure line is often the first of a report the guest is still
+            # printing, so the rest is kept before the guest stops.
+            elif isinstance(error, ScenarioFailure):
+                await self.console.settle(FAILURE_QUIET, FAILURE_DRAIN)
         finally:
             await self.power_off()
 

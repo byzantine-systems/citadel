@@ -1,4 +1,7 @@
-"""Machine lifecycle against the fake QEMU: console, QMP events, cleanup."""
+"""Machine lifecycle against the fake QEMU: console, QMP events, cleanup.
+
+Planted defect: a failure that powers off without draining the console, killed
+by test_a_failure_keeps_the_rest_of_the_report."""
 
 from __future__ import annotations
 
@@ -57,6 +60,27 @@ def test_qmp_shutdown_fails_waits_at_once(
 
     with pytest.raises(ScenarioFailure, match="QEMU SHUTDOWN"):
         asyncio.run(asyncio.wait_for(scenario(), 15))
+
+
+def test_a_failure_keeps_the_rest_of_the_report(
+    tools: Tools, profile: Profile, tmp_path: Path, script: Callable[..., None]
+) -> None:
+    """The line that fails a wait is often the first of a report the guest is
+    still printing, and the log keeps the rest of it."""
+    script(
+        ["out", "1> \r\n** exception error: bad argument\r\n"],
+        ["sleep", 0.2],
+        ["out", "     called as lists:keyfind(encoding, 1, {error,terminated})\r\n"],
+        ["hang"],
+    )
+
+    async def scenario() -> None:
+        async with Machine("m", profile, tmp_path / "m", tools, (r"\*\* exception",)) as machine:
+            await machine.console.wait("never")
+
+    with pytest.raises(ScenarioFailure, match=r"\*\* exception"):
+        asyncio.run(asyncio.wait_for(scenario(), 15))
+    assert b"{error,terminated}" in (tmp_path / "m" / "console.log").read_bytes()
 
 
 def test_cancellation_kills_the_guest(
