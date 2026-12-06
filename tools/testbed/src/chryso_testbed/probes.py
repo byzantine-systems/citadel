@@ -86,6 +86,14 @@ def require_present(machine: Machine, text: str, why: str) -> None:
         raise machine.console.fail(f"{why}: {text!r} never appeared")
 
 
+def require_before(machine: Machine, text: str, hit: Hit, why: str) -> None:
+    """`text` appeared, and began before `hit` did."""
+    at = machine.console.text().find(text.encode())
+    if not 0 <= at < hit.start:
+        where = "never appeared" if at < 0 else f"appeared after {hit.text!r}"
+        raise machine.console.fail(f"{why}: {text!r} {where}")
+
+
 # --- host-side TCP peers ---------------------------------------------------------
 
 

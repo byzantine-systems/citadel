@@ -16,6 +16,7 @@
  */
 #include "rng.h"
 #include "runtime_config.h"
+#include "runtime_cothread_state.h"
 #include "runtime_deadline.h"
 #include "runtime_syscall_handlers.h"
 #include "runtime_timer.h"
@@ -84,6 +85,13 @@ long runtime_sys_clock_nanosleep(va_list ap) {
 /* The previous handler consumes a copy of the argument list, and this handler
  * reads clk_id and tp from the original to decide whether to add the offset. */
 long runtime_sys_clock_gettime(va_list ap) {
+  /* ERTS's scheduler reads the clock on every pass over its run queue, even
+   * while an outstanding I/O task stops it polling (and so yielding) in
+   * epoll_pwait. That makes this read the one place a busy scheduler is sure
+   * to reach, so it is where a starved root gets its turn back. A preemptive
+   * kernel may switch threads here too, so ERTS already allows it.
+   */
+  runtime_co_preempt_point();
   va_list copy;
   va_copy(copy, ap);
   const long ret = previous_clock_gettime != nullptr

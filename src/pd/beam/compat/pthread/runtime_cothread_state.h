@@ -22,6 +22,13 @@ enum { RUNTIME_CO_STACK_SIZE = 512U * 1024U };
 [[nodiscard]] microkit_cothread_ref_t runtime_co_current(void);
 /* Yields to the cooperative scheduler after initialization, seL4 before it. */
 void runtime_co_yield_once(void);
+/* A preemption point for code that may run long without blocking. Off the
+ * root, yields once the root has gone unseen for a quantum (runtime_drain.h),
+ * so notifications still arrive, and otherwise returns at once. Call it only
+ * where a switch to another cothread is already allowed, with no runtime lock
+ * held.
+ */
+void runtime_co_preempt_point(void);
 
 /* runtime_stack_prepare_n (runtime_stack.h) with count fixed at exactly
  * LIBMICROKITCO_MAX_COTHREADS - 1. Any other count is an invalid argument and

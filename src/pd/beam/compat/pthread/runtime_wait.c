@@ -17,20 +17,24 @@
 #include <stdint.h>
 
 static microkit_cothread_sem_t io_wakeup_sem;
-static microkit_cothread_sem_t boot_idle_sem;
 static microkit_cothread_sem_t park_sem;
 static _Atomic(uint64_t) io_wake_generation;
 
 void runtime_wait_init(void) {
   microkit_cothread_semaphore_init(&io_wakeup_sem);
-  microkit_cothread_semaphore_init(&boot_idle_sem);
   microkit_cothread_semaphore_init(&park_sem);
   atomic_store_explicit(&io_wake_generation, 0, memory_order_relaxed);
 }
 
+/* The root never waits on a semaphore, since nothing would signal it and a
+ * blocked root sits in no queue, so it would run again only once every cothread
+ * parked at the same moment. A busy BEAM may never offer that moment, leaving
+ * init() unreturned and every notification undelivered. One yield runs each
+ * ready cothread once with the root still queued, and thread_drain() with its
+ * rearm does the rest from the event loop. */
 void thread_run_cothreads(void) {
   if (runtime_co_ready()) {
-    microkit_cothread_semaphore_wait(&boot_idle_sem);
+    microkit_cothread_yield();
   }
 }
 

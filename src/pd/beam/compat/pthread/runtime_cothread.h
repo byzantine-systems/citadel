@@ -22,8 +22,9 @@
 void thread_notified(microkit_channel ch);
 
 /*
- * Hand execution to cothreads at boot. Yielded cothreads may still be ready on
- * return, so follow it with thread_drain().
+ * Hand execution to cothreads at boot. Each ready cothread runs once and the
+ * root stays queued, so it returns while cothreads may still be ready. Follow
+ * it with thread_drain(), which bounds the rest and arms a timeout to resume.
  */
 void thread_run_cothreads(void);
 

@@ -17,6 +17,8 @@ MILESTONES = (
     "Handing off to ERTS core loop...",
     "MBR partitioning detected",
 )
+#: beam_server's init() has returned, so Microkit's event loop runs.
+EVENT_LOOP = "Microkit event loop live"
 
 
 # --- steps, shared with the isolated scenarios ------------------------------------
@@ -82,6 +84,9 @@ async def boot_shell_tcp(ctx: Context) -> None:
         async with ctx.step("boot"), asyncio.timeout(300):
             banner = await m.console.wait("Eshell")
         milestones(m)
+        # The root serves notifications from boot, so init() returns while ERTS
+        # boots, never only once every cothread happens to park.
+        probes.require_before(m, EVENT_LOOP, banner, "the event loop came up after the shell")
         ctx.record("boot-smoke", milestone_count=len(MILESTONES))
         async with ctx.step("shell"), asyncio.timeout(240):
             await shell(ctx, m, banner)
@@ -118,7 +123,7 @@ async def lifecycle_config_failure(ctx: Context) -> None:
     async with ctx.boot("lifecycle-failure-image") as m, asyncio.timeout(90):
         await m.console.wait(r"BEAM\|lifecycle\|FATAL\|stage=config\|status=config-serial\|code=1")
         probes.require_absent(m, r"BEAM\|boot\|", "boot state appeared after config failed")
-        probes.require_absent(m, "Microkit event loop live", "event loop ran with partial state")
+        probes.require_absent(m, EVENT_LOOP, "event loop ran with partial state")
         probes.require_absent(
             m, rf"ROOT\|fault\|child={ctx.abi.beam}", "a config failure requested a restart"
         )
