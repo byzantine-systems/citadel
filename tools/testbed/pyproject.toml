@@ -43,6 +43,8 @@ warn_unreachable = true
 warn_unused_ignores = true
 show_error_codes = true
 files = ["src", "tests", "fuzz"]
+# As pytest's `pythonpath`, so a bare `mypy` here finds the package.
+mypy_path = "src"
 
 [[tool.mypy.overrides]]
 module = ["hypothesis.*", "hypothesis_jsonschema.*"]
