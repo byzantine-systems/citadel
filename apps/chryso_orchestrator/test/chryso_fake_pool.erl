@@ -154,14 +154,16 @@ slot(Class) ->
         wake_mode => normal,
         pending => false,
         wakes => 0,
-        queued => 0
+        queued => 0,
+        draining => false
     }.
 
 handle_call(read_pool, _From, #{slots := Slots} = S) ->
     Keys = lists:sort(maps:keys(Slots)),
     Pages = [page(K, maps:get(K, Slots), S) || K <- Keys],
     Windows = [window_bytes(K, maps:get(K, Slots)) || K <- Keys],
-    {reply, {ok, iolist_to_binary([Pages, Windows])}, S};
+    Identities = [identity_bytes(K, maps:get(K, Slots)) || K <- Keys],
+    {reply, {ok, iolist_to_binary([Pages, Windows, Identities])}, S};
 handle_call({stop_row, K}, _From, #{slots := Slots} = S) ->
     #{K := #{row := {_, G}} = Slot} = Slots,
     {reply, ok, root_changed(S#{slots := Slots#{K := Slot#{row := {stopped, G}}}})};
@@ -181,7 +183,8 @@ handle_call({start, K, G}, _From, #{slots := Slots} = S) ->
         worker := Worker,
         completions := chryso_journal:new(G, ?CAPACITY, 0),
         ack := 0,
-        request_ack := 0
+        request_ack := 0,
+        draining := false
     },
     {reply, ok, root_changed(publish(K, S#{slots := Slots#{K := Slot1}}))};
 handle_call({wake_mode, K, Mode}, _From, #{slots := Slots} = S) ->
@@ -305,7 +308,8 @@ command(?CHRYSO_POOL_OP_COMMIT_IDENTITY, K, G, Body, _Now, #{slots := Slots} = S
                     generation => G,
                     crc => chryso_pool_identity:crc(K, maps:get(class, Slot), G, Ref),
                     round => 0,
-                    valid => true
+                    valid => true,
+                    workload => Ref
                 },
                 requests := chryso_journal:new(G, ?CAPACITY, ?RESERVE),
                 bodies := #{},
@@ -330,7 +334,7 @@ request_op(?CHRYSO_POOL_OP_PUBLISH_REQUEST, K, G, Body, Slot, #{slots := Slots} 
     E = chryso_abi_codec:journal_entry_from_binary(Body),
     #{request_id := Id, kind := KindWire, payload := P, payload_length := Len} = E,
     {ok, Kind} = chryso_abi_codec:request_kind_to_atom(KindWire),
-    Item = #{id => Id, control => Kind =/= work, payload => binary:part(P, 0, Len)},
+    Item = #{id => Id, control => Kind =/= work, kind => Kind, payload => binary:part(P, 0, Len)},
     case Requests =/= none andalso chryso_journal:generation(Requests) =:= G of
         false ->
             {corrupt, 0, 0, RAck, S};
@@ -408,6 +412,22 @@ serve(K, #{slots := Slots} = S) ->
                     chryso_journal:head(Completions) - Ack < ?CAPACITY andalso
                     chryso_journal:take(G, RAck, Requests)
             of
+                {ok, Seq, #{kind := drain, id := Id}} when not map_get(draining, Slot) ->
+                    %% exec.c: a DRAIN starts draining, and its drained
+                    %% completion follows every job accepted before it,
+                    %% which this worker has answered already.
+                    Drained = #{id => Id, control => false, payload => <<>>, ckind => drained},
+                    {ok, Completions1} = chryso_journal:publish(Drained, Ack, true, Completions),
+                    Slot1 = Slot#{
+                        completions := Completions1, request_ack := Seq, draining := true
+                    },
+                    serve(K, publish(K, S#{slots := Slots#{K := Slot1}}));
+                {ok, Seq, #{control := false, id := Id}} when map_get(draining, Slot) ->
+                    %% Work after the DRAIN is answered draining, never run.
+                    Refused = #{id => Id, control => false, payload => <<>>, status => draining},
+                    {ok, Completions1} = chryso_journal:publish(Refused, Ack, true, Completions),
+                    Slot1 = Slot#{completions := Completions1, request_ack := Seq},
+                    serve(K, publish(K, S#{slots := Slots#{K := Slot1}}));
                 {ok, Seq, #{control := false} = Item} ->
                     {ok, Completions1} = chryso_journal:publish(Item, Ack, true, Completions),
                     Slot1 = Slot#{completions := Completions1, request_ack := Seq},
@@ -485,6 +505,24 @@ publish(K, #{slots := Slots} = S) ->
 root_changed(#{seq := Seq} = S) ->
     S#{seq := Seq + 2}.
 
+%% The slot's identity header as beam_server copies it into a snapshot: all
+%% zero before any want or commit, otherwise its fields and seal.
+identity_bytes(_K, #{identity := none}) ->
+    <<0:(64 * 8)>>;
+identity_bytes(K, #{class := Class, identity := #{generation := G, crc := Crc} = Id}) ->
+    chryso_abi_codec:worker_identity_header_to_binary(#{
+        magic => ?CHRYSO_MAGIC_WORKER_IDENTITY,
+        abi_version => ?CHRYSO_ABI_VERSION,
+        slot => K,
+        class => Class,
+        generation => G,
+        workload_ref => maps:get(workload, Id, 0),
+        crc32 => Crc,
+        desired => 0,
+        completion_ack => 0,
+        round => maps:get(round, Id, 0)
+    }).
+
 identity_set(K, Field, Value, #{slots := Slots} = S) ->
     #{K := #{identity := Identity} = Slot} = Slots,
     true = is_map(Identity),
@@ -527,15 +565,25 @@ window_bytes(K, #{completions := J, ack := Ack, bodies := Bodies}) ->
         Header | [maps:get(I, Copied, <<0:2048>>) || I <- lists:seq(0, ?CAPACITY - 1)]
     ]).
 
-completion_entry(G, Seq, #{id := Id, payload := P}, Bodies) ->
+completion_entry(G, Seq, #{id := Id, payload := P} = Item, Bodies) ->
+    Kind =
+        case maps:get(ckind, Item, work) of
+            work -> ?CHRYSO_COMPLETION_KIND_WORK;
+            drained -> ?CHRYSO_COMPLETION_KIND_DRAINED
+        end,
+    Status =
+        case maps:get(status, Item, ok) of
+            ok -> ?CHRYSO_COMPLETION_STATUS_OK;
+            draining -> ?CHRYSO_COMPLETION_STATUS_DRAINING
+        end,
     chryso_abi_codec:journal_entry_to_binary(#{
         generation => G,
         sequence => Seq,
         request_id => Id,
         workload_id => maps:get(Id, Bodies, 0),
         deadline_ticks => 0,
-        kind => ?CHRYSO_COMPLETION_KIND_WORK,
-        status => ?CHRYSO_COMPLETION_STATUS_OK,
+        kind => Kind,
+        status => Status,
         payload_length => byte_size(P),
         flags => 0,
         payload => <<P/binary, 0:((192 - byte_size(P)) * 8)>>

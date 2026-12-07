@@ -137,10 +137,17 @@
       "the arena's no-reuse control is built only into arena-bump-image, never into a shipped or traced beam_server, checked against the control ELF"
     ]
   },
+  "clock-fixture-absent": {
+    "kind": "generated-artifact",
+    "protects": [
+      "the clock cost fixture is in beam_test.elf and in no shipped beam_server.elf or worker.elf"
+    ]
+  },
   "test-only-patches": {
     "kind": "pure",
     "protects": [
       "ERTS flags and the arena zero fixture patch only beam_test.elf images, never a production image",
+      "the clock fixture patches only beam_test.elf images, on any profile",
       "each measurement arm changes exactly one ERTS flag",
       "an image names its topology only by profile: an unknown profile, an old topology argument and a test Root outside the restart profile are refused"
     ]
@@ -396,7 +403,13 @@
   "pool-nc-absent": {
     "kind": "generated-artifact",
     "protects": [
-      "the readiness smoke's skipped slot check is built only into the control worker.elf, never into a shipped, traced or arena control one, checked against the control's marker"
+      "the readiness smoke's skipped slot check, the liveness controls and the fault matrix's crash injector are each built only into their own worker.elf, never into a shipped, traced or arena control one, checked against each flavour's marker"
+    ]
+  },
+  "pool-crash-equivalence": {
+    "kind": "generated-artifact",
+    "protects": [
+      "pool-crash-image differs from pool-image only by its worker: the same system.sdf, capacity.json and image record, and worker symbols that differ by the crash injector's marker alone"
     ]
   },
   "pool-nc-equivalence": {
@@ -427,6 +440,12 @@
     "kind": "generated-artifact",
     "protects": [
       "pool-quiet-image differs from pool-image only by its beam_test: the same system.sdf and capacity.json, and beam_test symbols that differ by the injector's marker alone"
+    ]
+  },
+  "orch-config-gate": {
+    "kind": "pure",
+    "protects": [
+      "the release escript accepts every orchestrator config document drawn from each key's domain and writes exactly it into orch.config, adds nothing for an empty one, and refuses every document with a value outside its domain or a name outside the schema, naming the key and writing nothing"
     ]
   },
   "pool-gate-laws": {

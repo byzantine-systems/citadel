@@ -20,6 +20,7 @@ And in the model itself:
 | `Plan.crashes` keeps whole epochs only | the record-with-entry and clear-with-removal searches |
 | `Record.decode` skips the CRC | test_no_single_corrupted_byte_decodes_as_a_record |
 | `placement` grows into a new sector, never a leftover one | the links-before-zeroing searches |
+| `recover` ignores what the old slot now holds | `StaleRecord`, `stale()` |
 
 Non-law: a crashed rename of an empty file may leave both names. It has no
 chain to share, so no record is written for it.
@@ -35,6 +36,7 @@ import pytest
 from hypothesis import find, given, settings
 from hypothesis import strategies as st
 from hypothesis.errors import NoSuchExample
+from hypothesis.stateful import RuleBasedStateMachine, initialize, invariant, precondition, rule
 
 from chryso_testbed.renaming import (
     FIXED,
@@ -237,6 +239,51 @@ def stale(draw: st.DrawFn) -> Volume:
 @given(v=stale())
 def test_a_stale_record_changes_nothing(v: Volume) -> None:
     assert settled(v).names() == v.names()
+
+
+class StaleRecord(RuleBasedStateMachine):
+    """`stale()` as a machine. A rename whose clear never reached the disk,
+    then removes and creates, each enabled only where it can happen, and a
+    mount changes nothing after every step."""
+
+    volume: Volume
+
+    @initialize(case=cases())
+    def clear_never_landed(self, case: Case) -> None:
+        self.volume = Plan(case.plan().epochs[:-1]).done(case.volume)
+
+    def live(self) -> list[tuple[str, str]]:
+        return [(d.name, e.name) for d in self.volume.dirs for _, e in self.volume.entries(d.name)]
+
+    def free_names(self) -> list[tuple[str, str]]:
+        taken = set(self.live())
+        return [(d, n) for d in ("P", "Q") for n in ("a", "b", *OTHERS) if (d, n) not in taken]
+
+    def free_clusters(self) -> list[int]:
+        used = {e.cluster for d in self.volume.dirs for _, e in self.volume.entries(d.name)}
+        return [0, *(x for x in range(2, 12) if x not in used)]
+
+    @precondition(lambda self: bool(self.live()))
+    @rule(data=st.data())
+    def remove(self, data: st.DataObject) -> None:
+        name = data.draw(st.sampled_from(self.live()), label="live name")
+        slot, entry = self.volume.locate(*name)
+        self.volume = put(self.volume, slot, replace(entry, live=False)).onto(self.volume)
+
+    @precondition(lambda self: bool(self.free_names()))
+    @rule(data=st.data())
+    def create(self, data: st.DataObject) -> None:
+        d, name = data.draw(st.sampled_from(self.free_names()), label="free name")
+        cluster = data.draw(st.sampled_from(self.free_clusters()), label="cluster")
+        self.volume = create(self.volume, d, name, cluster).done(self.volume)
+
+    @invariant()
+    def a_stale_record_changes_nothing(self) -> None:
+        assert settled(self.volume).names() == self.volume.names()
+
+
+StaleRecord.TestCase.settings = settings(max_examples=200, stateful_step_count=8, deadline=None)
+TestStaleRecord = StaleRecord.TestCase
 
 
 # --- the planted designs, each found out ---------------------------------------------

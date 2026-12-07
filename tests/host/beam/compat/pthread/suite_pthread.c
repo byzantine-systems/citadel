@@ -1,5 +1,14 @@
 /* runtime_token_counter.h, runtime_tls_row.h and runtime_drain.h: thread
- * identity, thread-specific data teardown and the root drain decision. */
+ * identity, thread-specific data teardown, the root drain decision and the
+ * root starvation test.
+ *
+ * Planted defects, each applied to a copy of runtime_drain.h, and the law
+ * that kills it.
+ *   the drain ignores `starved`          test_drain_starved
+ *   no starvation once the counter wraps test_root_starved (wrap rows)
+ *   a zero quantum starves               test_root_starved (zero rows)
+ *   starved only past the quantum        test_root_starved (exact row)
+ */
 #include "check.h"
 
 #include "runtime_drain.h"
@@ -138,13 +147,13 @@ static void test_key_deleted_during_teardown(void) {
 
 /* Each table row, and the loop it drives: at most `limit` yields. */
 static void test_drain_table(void) {
-  CHECK(runtime_drain_next(false, 0, 4) == runtime_drain_idle);
-  CHECK(runtime_drain_next(false, 4, 4) == runtime_drain_idle);
-  CHECK(runtime_drain_next(false, UINT32_MAX, 4) == runtime_drain_idle);
-  CHECK(runtime_drain_next(true, 0, 4) == runtime_drain_run);
-  CHECK(runtime_drain_next(true, 3, 4) == runtime_drain_run);
-  CHECK(runtime_drain_next(true, 4, 4) == runtime_drain_rearm);
-  CHECK(runtime_drain_next(true, 0, 0) == runtime_drain_rearm);
+  CHECK(runtime_drain_next(false, false, 0, 4) == runtime_drain_idle);
+  CHECK(runtime_drain_next(false, false, 4, 4) == runtime_drain_idle);
+  CHECK(runtime_drain_next(false, false, UINT32_MAX, 4) == runtime_drain_idle);
+  CHECK(runtime_drain_next(false, true, 0, 4) == runtime_drain_run);
+  CHECK(runtime_drain_next(false, true, 3, 4) == runtime_drain_run);
+  CHECK(runtime_drain_next(false, true, 4, 4) == runtime_drain_rearm);
+  CHECK(runtime_drain_next(false, true, 0, 0) == runtime_drain_rearm);
 
   for (uint32_t limit = 0; limit < 8; limit++) {
     for (uint32_t busy = 0; busy < 12; busy++) {
@@ -152,7 +161,7 @@ static void test_drain_table(void) {
       uint32_t yields = 0;
       runtime_drain_step step = runtime_drain_run;
       for (uint32_t rounds = 0; step == runtime_drain_run; rounds++) {
-        step = runtime_drain_next(rounds < busy, rounds, limit);
+        step = runtime_drain_next(false, rounds < busy, rounds, limit);
         yields += step == runtime_drain_run;
       }
       CHECK_EQ_U64(yields, busy < limit ? busy : limit);
@@ -161,8 +170,50 @@ static void test_drain_table(void) {
   }
 }
 
+/* A root back from starvation goes to the event loop at once, whatever else
+ * holds, and never lends the busy cothreads another round. */
+static void test_drain_starved(void) {
+  for (uint32_t limit = 0; limit < 8; limit++) {
+    for (uint32_t rounds = 0; rounds < 12; rounds++) {
+      CHECK(runtime_drain_next(true, true, rounds, limit) ==
+            runtime_drain_rearm);
+      CHECK(runtime_drain_next(true, false, rounds, limit) ==
+            runtime_drain_rearm);
+    }
+  }
+  CHECK(runtime_drain_next(true, true, UINT32_MAX, UINT32_MAX) ==
+        runtime_drain_rearm);
+}
+
+/* Starved exactly when the counter has moved at least a quantum past the
+ * root's last turn, across a wrap, and never with a zero quantum. */
+static void test_root_starved(void) {
+  CHECK(!runtime_root_starved(100, 100, 10));
+  CHECK(!runtime_root_starved(109, 100, 10));
+  CHECK(runtime_root_starved(110, 100, 10));
+  CHECK(runtime_root_starved(UINT64_MAX, 0, 10));
+  /* The counter wrapped between the two reads. */
+  CHECK(!runtime_root_starved(3, UINT64_MAX - 5, 10));
+  CHECK(runtime_root_starved(4, UINT64_MAX - 5, 10));
+  CHECK(!runtime_root_starved(UINT64_MAX, 0, 0));
+  CHECK(!runtime_root_starved(0, 0, 0));
+
+  uint64_t seed = 0x9e3779b97f4a7c15U;
+  for (uint32_t i = 0; i < 4096; i++) {
+    seed = seed * 6364136223846793005U + 1442695040888963407U;
+    const uint64_t seen = seed;
+    const uint64_t gap = (seed >> 17) & 0xffffU;
+    const uint64_t quantum = (seed >> 41) & 0xffffU;
+    /* `seen + gap` may wrap, and the verdict depends on the gap alone. */
+    CHECK(runtime_root_starved(seen + gap, seen, quantum) ==
+          (quantum != 0 && gap >= quantum));
+  }
+}
+
 int main(void) {
   test_drain_table();
+  test_drain_starved();
+  test_root_starved();
   test_tokens_never_repeat();
   test_token_exhaustion();
   test_destructor_rules();

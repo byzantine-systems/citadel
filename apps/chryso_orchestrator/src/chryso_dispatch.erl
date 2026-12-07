@@ -32,10 +32,25 @@ before its message is sent and the time it waits in the mailbox counts. A caller
 to the dispatcher, which still settles it and gives its place back; a late
 reply to a dead caller is dropped by the runtime.
 
+**Settles (B6.10).** The slot lifecycle's `{settle, K, G}` is answered
+only when the core emits `{settled, K, G}`, so the lifecycle commits no
+newer generation before every request of the faulted slot has its answer
+(law F1). The core's `{settle_read, K, G}` is a completions read sent at
+once, whose answer alone may settle the slot, so the ack it decides by was
+read after the fault was known. A read that fails settles nothing; the
+lifecycle asks again, and its own deadline bounds the wait.
+
 Counters (`stats/0`): `offered` (every call), `pending_refused` (refused
 by the bound), `down` (the dispatcher was not running), and the core's
-tallies. Law: once quiet, `offered = pending_refused + down + core
-offered + stale`.
+tallies, every reply counted by kind (`answers`), and the oldest waiting
+request's age (`oldest_pending_ms`, `none` with none waiting). Law: once
+quiet, `offered = pending_refused + down + core offered + stale`.
+
+**Telemetry (B6.11).** Every reply emits `[chryso, dispatch, reply]` with
+`#{latency_ms}` from its submit, and `#{answer, class}` as metadata: the
+answer's kind and the request's class, never its workload, so whoever
+counts the event keeps bounded labels. A handler runs in this process, so
+`chryso_metrics` attaches one that only bumps preallocated counters.
 """.
 -behaviour(gen_server).
 
@@ -76,6 +91,10 @@ how often completions and routes are read, and where routes come from.
     callers := #{pos_integer() => gen_server:from()},
     requests := gen_server:request_id_collection(),
     timers := #{pos_integer() => reference()},
+    %% Each caller's class and submit time, for the reply's telemetry event.
+    submitted := #{pos_integer() => {non_neg_integer(), non_neg_integer()}},
+    %% The lifecycle's one waiting settle per slot: its generation and caller.
+    settles := #{non_neg_integer() => {pos_integer(), gen_server:from()}},
     reading := boolean(),
     router := none | {pid(), reference()},
     routes := fun(() -> [chryso_route:route()]),
@@ -127,21 +146,22 @@ submit(Class, #{workload := W, payload := P} = Request, DeadlineMs) when
 
 call(Counters, Class, Request, DeadlineMs) ->
     Deadline = clock() + DeadlineMs,
-    try gen_server:send_request(?NAME, {submit, Class, Request, Deadline}) of
-        ReqId ->
+    case whereis(?NAME) of
+        undefined ->
+            %% Not registered: nothing is sent, so the place goes back.
+            atomics:sub(Counters, ?PENDING, 1),
+            atomics:add(Counters, ?DOWN, 1),
+            {error, down};
+        Pid ->
+            ReqId = gen_server:send_request(Pid, {submit, Class, Request, Deadline}),
             case gen_server:receive_response(ReqId, DeadlineMs + ?GRACE_MS) of
                 {reply, Answer} -> Answer;
                 timeout -> {error, timeout};
-                %% The dispatcher died with the request: its place died
-                %% with the counter it was taken from or is given back below.
+                %% The dispatcher died with the request (or between the
+                %% lookup and the send, as a noproc): its place died with the
+                %% counter it was taken from.
                 {error, _} -> {error, down}
             end
-    catch
-        error:badarg ->
-            %% Not registered: nothing was sent, so the place goes back.
-            atomics:sub(Counters, ?PENDING, 1),
-            atomics:add(Counters, ?DOWN, 1),
-            {error, down}
     end.
 
 -doc "The caller-side counters and the core's tallies.".
@@ -202,6 +222,8 @@ init(#{max_pending := Max, drain_ms := Drain, routes_ms := RoutesMs, routes := S
         callers => #{},
         requests => gen_server:reqids_new(),
         timers => #{},
+        submitted => #{},
+        settles => #{},
         reading => false,
         router => none,
         routes => Source,
@@ -218,17 +240,31 @@ init(#{max_pending := Max, drain_ms := Drain, routes_ms := RoutesMs, routes := S
 -spec handle_call(term(), gen_server:from(), data()) ->
     {reply, term(), data()} | {noreply, data()}.
 handle_call({submit, Class, Request, Deadline}, From, #{next_id := Id, callers := C} = D) ->
-    D1 = D#{next_id := Id + 1, callers := C#{Id => From}},
+    #{submitted := Sub} = D,
+    D1 = D#{
+        next_id := Id + 1, callers := C#{Id => From}, submitted := Sub#{Id => {Class, clock()}}
+    },
     {noreply, feed({submit, Id, Class, Request, Deadline, clock()}, D1)};
+handle_call({Kind, K, G}, _From, D) when
+    (Kind =:= drain orelse Kind =:= abandon), is_integer(K), K >= 0, is_integer(G), G > 0
+->
+    %% From the slot lifecycle: drain slot K at G, or, past the drain's
+    %% deadline, abandon what it holds there.
+    {reply, ok, feed({Kind, K, G}, D)};
+handle_call({settle, K, G}, From, #{settles := Settles} = D) when
+    is_integer(K), K >= 0, is_integer(G), G > 0
+->
+    %% From the slot lifecycle: K faulted at G. Answered once settled. One
+    %% waiter per slot: a repeat replaces the caller it repeats (that one has
+    %% passed its deadline), and a newer generation supersedes an older one,
+    %% so a settle that never completes holds nothing for long.
+    {noreply, feed({settle, K, G}, D#{settles := Settles#{K => {G, From}}})};
 handle_call(stats, _From, #{counters := Counters, core := Core} = D) ->
-    #{tallies := T} = chryso_dispatch_core:view(Core),
-    Stats = #{
+    Stats = (chryso_dispatch_core:stats(Core, clock()))#{
         offered => atomics:get(Counters, ?OFFERED),
         pending => atomics:get(Counters, ?PENDING),
         pending_refused => atomics:get(Counters, ?REFUSED),
-        down => atomics:get(Counters, ?DOWN),
-        core => T,
-        per_slot => chryso_dispatch_core:pending(Core)
+        down => atomics:get(Counters, ?DOWN)
     },
     {reply, Stats, D};
 handle_call(decisions, _From, #{log := Log} = D) ->
@@ -295,7 +331,15 @@ answered({published, K, G, Id}, Response, D) ->
 answered({probed, K, G}, Response, D) ->
     feed({probed, K, G, port_answer(Response)}, D);
 answered({acked, K, G}, Response, D) ->
-    feed({acked, K, G, port_answer(Response)}, D).
+    feed({acked, K, G, port_answer(Response)}, D);
+answered({settle_read, K, G}, {reply, Windows}, D) when is_map(Windows) ->
+    feed({settle_window, K, G, maps:get(K, Windows, none)}, D);
+answered({settle_read, _K, _G}, _Error, D) ->
+    D;
+answered({drained, _K, _G}, _Response, D) ->
+    %% The fleet admitted or refused the notice; a lost one leaves the slot
+    %% draining until its deadline fences it, which is the failure path.
+    D.
 
 %% A port that died answers every command as lost.
 port_answer({reply, Answer}) -> Answer;
@@ -320,7 +364,8 @@ perform({reply, Id, Answer}, #{callers := C, counters := Counters, timers := T} 
             gen_server:reply(From, Answer),
             atomics:sub(Counters, ?PENDING, 1),
             cancel_timer(maps:get(Id, T, none)),
-            D#{callers := C1, timers := maps:remove(Id, T)};
+            D1 = replied(Id, Answer, D),
+            D1#{callers := C1, timers := maps:remove(Id, T)};
         error ->
             D
     end;
@@ -330,10 +375,41 @@ perform({hint, K, G}, D) ->
     send(chryso_pool_port:hint_request(K, G), {probed, K, G}, D);
 perform({ack, K, G, Seq}, D) ->
     send(chryso_pool_port:ack_request(K, G, Seq), {acked, K, G}, D);
+perform({drained, K, G}, D) ->
+    %% The drain's gate opened: tell the slot lifecycle, without waiting.
+    send({chryso_pool_fleet, {intent, {drain_complete, K, G}}}, {drained, K, G}, D);
+perform({settle_read, K, G}, D) ->
+    send(chryso_pool_port:completions_request(), {settle_read, K, G}, D);
+perform({settled, K, G}, #{settles := Settles} = D) ->
+    case Settles of
+        #{K := {G, From}} ->
+            gen_server:reply(From, ok),
+            D#{settles := maps:remove(K, Settles)};
+        #{} ->
+            D
+    end;
 perform({deadline, Id, At}, #{timers := T} = D) ->
     Epoch = persistent_term:get({?MODULE, epoch}),
     Ref = erlang:start_timer(At + Epoch, self(), {deadline, Id}, [{abs, true}]),
     D#{timers := T#{Id => Ref}}.
+
+%% One telemetry event per reply: its latency from the submit, with the
+%% answer's kind and the class as metadata, never the workload (law M7).
+replied(Id, Answer, #{submitted := Sub} = D) ->
+    case maps:take(Id, Sub) of
+        {{Class, At}, Sub1} ->
+            telemetry:execute(
+                [chryso, dispatch, reply],
+                #{latency_ms => max(clock() - At, 0)},
+                #{answer => answer_kind(Answer), class => Class}
+            ),
+            D#{submitted := Sub1};
+        error ->
+            D
+    end.
+
+answer_kind(A) when is_atom(A) -> A;
+answer_kind(A) when is_tuple(A) -> element(1, A).
 
 send({Server, Request}, Label, #{requests := Rs} = D) ->
     D#{requests := gen_server:send_request(Server, Request, Label, Rs)}.

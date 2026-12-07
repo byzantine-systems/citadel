@@ -42,6 +42,23 @@ defect beside it on a copy:
   so every publish before it was admitted and the refused one was not (only
   head - ack + reserve >= capacity checked)
 
+The fault matrix (`chryso_pool:fault_matrix/4`, pool-fault-matrix-smoke)
+and the BEAM reset (`chryso_pool:before_reset/4` and `after_reset/4`,
+pool-reset-smoke) have fixed tables, `MATRIX_TABLE` and `RESET_TABLE`, and
+generation rules: after each of the matrix's first two faults the slot is
+back at a strictly newer generation, and after a reset the adopted slot runs
+above the generation before it. Laws (tests/test_pool_faults.py), each
+killed by the planted defect beside it on a copy:
+
+- every correct run is judged clean, whatever its generations (the
+  generation rule reversed)
+- any one fixed field changed is reported naming that step and field (the
+  before-acceptance echo left out of the table)
+- a step missing or repeated is reported (records kept in a dict, so a
+  repeat overwrites)
+- a generation that did not rise is reported (the reset's generation
+  compared with `>=`)
+
 The notification script (`chryso_pool:notified/6`, pool-notification-smoke)
 has its own model: `notified_steps` states every step's record when every
 one of `n` publishes lost its notification and the port's scan tick woke
@@ -626,4 +643,212 @@ def judge_lifecycle(records: Sequence[frames.Frame]) -> list[str]:
         problems.append(
             f"ready: worker_generation is {ready.get('worker_generation')}, expected {generation}"
         )
+    return problems
+
+
+#: The drain script's steps (`chryso_pool:drain/4`), in order.
+DRAIN_STEPS = ("assign", "ready", "release", "drain", "work", "replay")
+
+
+def drain_steps(mode: str) -> dict[str, dict[str, str]]:
+    """Every step's fixed fields for a drain run in `mode`: `normal` (the spin
+    in flight answers ok before the slot stops) or `timeout` (the slot is
+    fenced, so the spin answers unknown). Either way the slot ends unassigned
+    with no owner. `slot` and `phases` are the run's own."""
+    return {
+        "assign": {"result": "assigned"},
+        "ready": {"phase": "ready"},
+        "release": {"result": "released", "in_flight": "true"},
+        "drain": {"final": "unassigned", "owner": "none"},
+        "work": {"answer": "ok" if mode == "normal" else "unknown"},
+        "replay": {"result": "match"},
+    }
+
+
+def judge_drain(records: Sequence[frames.Frame], mode: str) -> list[str]:
+    """What separates the probe's records from a drain that waited for its
+    work (`normal`) or fenced the slot past its deadline (`timeout`): every
+    step once with its fixed fields, and the slot seen draining."""
+    problems: list[str] = []
+    seen: dict[str, dict[str, str]] = {}
+    for record in records:
+        fields = dict(record.fields)
+        if record.kind not in DRAIN_STEPS:
+            problems.append(f"{record.kind} record: {fields}")
+            continue
+        if record.kind in seen:
+            problems.append(f"{record.kind}: reported twice")
+        seen[record.kind] = fields
+    table = drain_steps(mode)
+    for step in DRAIN_STEPS:
+        got = seen.get(step)
+        if got is None:
+            problems.append(f"{step}: missing")
+            continue
+        for key, value in table[step].items():
+            if got.get(key) != value:
+                problems.append(f"{step}: {key} is {got.get(key)}, expected {value}")
+    phases = seen.get("drain", {}).get("phases", "")
+    if "draining" not in phases.split(">"):
+        problems.append(f"drain: phases is {phases}, expected draining among them")
+    return problems
+
+
+#: The fault matrix's steps, in the order `chryso_pool:fault_matrix/4`
+#: prints them (pool-fault-matrix-smoke).
+MATRIX_STEPS = (
+    "assign",
+    "published",
+    "after_completion",
+    "before_acceptance",
+    "quarantine",
+    "start",
+    "reclaim",
+    "poison",
+    "replay",
+)
+
+#: Every step's fixed fields for a correct fault matrix (law F2, Q1 to Q3,
+#: P1): a completion published before the crash answers its result and the
+#: crashed request `unknown`; a crash at offer and the echo behind it, never
+#: taken, both `retry`; the third fault quarantines, Root refuses a START,
+#: the reclaim returns the slot to unassigned, the workload is refused as
+#: poisoned until pardoned, then comes back ready.
+MATRIX_TABLE: dict[str, dict[str, str]] = {
+    "assign": {"result": "assigned"},
+    "published": {"seen": "true"},
+    "after_completion": {"echo": "ok", "crash": "unknown"},
+    "before_acceptance": {"crash": "retry", "echo": "retry"},
+    "quarantine": {"crash": "unknown", "final": "quarantined", "row": "quarantined"},
+    "start": {"result": "refused"},
+    "reclaim": {"result": "reclaimed", "final": "unassigned"},
+    "poison": {"assign": "poisoned", "pardon": "pardoned", "again": "assigned", "ready": "ready"},
+    "replay": {"result": "match"},
+}
+
+
+def _by_step(
+    records: Sequence[frames.Frame], steps: Sequence[str], problems: list[str]
+) -> dict[str, dict[str, str]]:
+    """Each record's fields by step: an unknown step, or one seen twice, is
+    a problem."""
+    seen: dict[str, dict[str, str]] = {}
+    for record in records:
+        fields = dict(record.fields)
+        if record.kind not in steps:
+            problems.append(f"{record.kind} record: {fields}")
+            continue
+        if record.kind in seen:
+            problems.append(f"{record.kind}: reported twice")
+        seen[record.kind] = fields
+    return seen
+
+
+def _held_to(
+    seen: Mapping[str, Mapping[str, str]],
+    steps: Sequence[str],
+    table: Mapping[str, Mapping[str, str]],
+    problems: list[str],
+) -> None:
+    """Every step present with its fixed fields."""
+    for step in steps:
+        got = seen.get(step)
+        if got is None:
+            problems.append(f"{step}: missing")
+            continue
+        for key, value in table[step].items():
+            if got.get(key) != value:
+                problems.append(f"{step}: {key} is {got.get(key)}, expected {value}")
+
+
+def _generation(fields: Mapping[str, str] | None) -> int | None:
+    try:
+        return int((fields or {})["generation"])
+    except KeyError, ValueError:
+        return None
+
+
+def judge_fault_matrix(records: Sequence[frames.Frame]) -> list[str]:
+    """What separates the probe's records from a correct fault matrix: every
+    step once with its fixed fields, and the slot back at a strictly newer
+    generation after each of the first two faults (generations only grow,
+    law L6)."""
+    problems: list[str] = []
+    seen = _by_step(records, MATRIX_STEPS, problems)
+    _held_to(seen, MATRIX_STEPS, MATRIX_TABLE, problems)
+    for earlier, later in (
+        ("assign", "after_completion"),
+        ("after_completion", "before_acceptance"),
+    ):
+        before, after = _generation(seen.get(earlier)), _generation(seen.get(later))
+        if before is None or after is None or after <= before:
+            problems.append(f"{later}: generation is {after}, expected above {earlier}'s {before}")
+    return problems
+
+
+#: The steps of `chryso_pool:hang/4`, in order (pool-hang-smoke).
+HANG_STEPS = ("assign", "stalled", "replaced", "answers", "echo", "replay")
+
+#: Every step's fixed fields for a hung worker that was stopped and replaced:
+#: the stall answers `unknown`, since the worker took it and never finished.
+HANG_TABLE: dict[str, dict[str, str]] = {
+    "assign": {"result": "assigned"},
+    "stalled": {"in_flight": "true"},
+    "replaced": {},
+    "answers": {"stall": "unknown"},
+    "echo": {"answer": "ok", "payload": "match"},
+    "replay": {"result": "match"},
+}
+#: What the echo behind the stall may answer: `unknown` if the worker took it
+#: before it was stopped, `retry` if not. It ran in neither case.
+BEHIND = ("unknown", "retry")
+
+
+def judge_hang(records: Sequence[frames.Frame]) -> list[str]:
+    """What separates the probe's records from a hang that was recovered (law
+    H1): every step once with its fixed fields, the echo behind the stall never
+    answered as done, and the slot back at a newer generation."""
+    problems: list[str] = []
+    seen = _by_step(records, HANG_STEPS, problems)
+    _held_to(seen, HANG_STEPS, HANG_TABLE, problems)
+    before, after = _generation(seen.get("assign")), _generation(seen.get("replaced"))
+    if before is None or after is None or after <= before:
+        problems.append(f"replaced: generation is {after}, expected above {before}")
+    behind = seen.get("answers", {}).get("behind")
+    if behind not in BEHIND:
+        problems.append(f"answers: behind is {behind}, expected one of {', '.join(BEHIND)}")
+    return problems
+
+
+#: The steps of each boot of the reset smoke.
+RESET_BEFORE_STEPS = ("assign", "pending")
+RESET_AFTER_STEPS = ("adopt", "echo", "replay")
+
+RESET_TABLE: dict[str, dict[str, str]] = {
+    "assign": {"result": "assigned"},
+    "pending": {"published": "true", "running": "true"},
+    "adopt": {"owner": "match"},
+    "echo": {"answer": "ok", "payload": "match"},
+    "replay": {"result": "match"},
+}
+
+
+def judge_reset(before: Sequence[frames.Frame], after: Sequence[frames.Frame]) -> list[str]:
+    """What separates the two boots' records from a correct BEAM reset (law
+    R1): before it, the workload ready with an echo completed and unread and
+    a spin running; after it, the slot adopted for the same workload and
+    ready at a generation above the one before, where a fresh echo answers
+    its own payload, never the old incarnation's."""
+    problems: list[str] = []
+    first = _by_step(before, RESET_BEFORE_STEPS, problems)
+    second = _by_step(after, RESET_AFTER_STEPS, problems)
+    _held_to(first, RESET_BEFORE_STEPS, RESET_TABLE, problems)
+    _held_to(second, RESET_AFTER_STEPS, RESET_TABLE, problems)
+    old = _generation(first.get("assign"))
+    adopt = second.get("adopt", {})
+    new = _generation(adopt)
+    if old is None or new is None or new <= old:
+        problems.append(f"adopt: generation is {new}, expected above the old {old}")
+    if adopt.get("old_generation") not in (None, str(old)):
+        problems.append(f"adopt: old_generation is {adopt.get('old_generation')}, expected {old}")
     return problems

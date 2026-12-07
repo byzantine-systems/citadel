@@ -17,7 +17,7 @@
       testModules =
         lib.filter (m: m != "chryso_test") (erlModules ../tests) ++ erlModules ../apps/chryso_core/src;
 
-      images = [
+      images = lib.genAttrs [
         "default"
         "test-image"
         "restart-image"
@@ -31,6 +31,7 @@
         "fallback-image"
         "fallback-nomap-image"
         "arena-zero-image"
+        "clock-measure-image"
         "arena-dump-image"
         "arena-mcs0-image"
         "arena-sbc-image"
@@ -39,17 +40,24 @@
         "pool-image-nc"
         "pool-request-image-nc"
         "pool-quiet-image"
-      ];
+        "pool-crash-image"
+      ] (name: config.packages.${name});
+
+      disks = {
+        nc-gone = config.packages.disk-nc-gone;
+        nc-twice = config.packages.disk-nc-twice;
+        nc-early-ready = config.packages.disk-nc-early-ready;
+        nc-drain-fence-only = config.packages.disk-nc-drain-fence-only;
+        nc-settle-skip = config.packages.disk-nc-settle-skip;
+        nc-reset-no-adopt = config.packages.disk-nc-reset-no-adopt;
+        nc-hang-ignored = config.packages.disk-nc-hang-ignored;
+      };
 
       manifest = pkgs.writeText "testbed-manifest.json" (
         builtins.toJSON {
-          images = lib.genAttrs images (name: "${config.packages.${name}}");
+          images = lib.mapAttrs (_: image: "${image}") images;
           disk = "${config.packages.disk}";
-          disks = {
-            nc-gone = "${config.packages.disk-nc-gone}";
-            nc-twice = "${config.packages.disk-nc-twice}";
-            nc-early-ready = "${config.packages.disk-nc-early-ready}";
-          };
+          disks = lib.mapAttrs (_: disk: "${disk}") disks;
           abi = "${../interfaces/generated/system-abi.json}";
           qemu = "${pkgs.qemu}/bin/qemu-system-aarch64";
           qemu_img = "${pkgs.qemu}/bin/qemu-img";
@@ -176,6 +184,13 @@
     in
     {
       packages.testbed-manifest = manifest;
+
+      # Every image and disk the manifest names, for CI to build in one job and
+      # hand to the others (nix/ci-transfer-images.sh).
+      packages.testbed-images = pkgs.linkFarm "chrysopolis-testbed-images" (
+        images // { disk = config.packages.disk; } // lib.mapAttrs' (n: lib.nameValuePair "disk-${n}") disks
+      );
+
       packages.testbed-python = testPython;
 
       # nix run .#testbed -- shell test-image, or -- run -k <scenario>.

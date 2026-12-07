@@ -1,4 +1,7 @@
-"""Machine lifecycle against the fake QEMU: console, QMP events, cleanup."""
+"""Machine lifecycle against the fake QEMU: console, QMP events, cleanup.
+
+Planted defect: a failure that powers off without draining the console, killed
+by test_a_failure_keeps_the_rest_of_the_report."""
 
 from __future__ import annotations
 
@@ -6,6 +9,7 @@ import asyncio
 import itertools
 import json
 import os
+import signal
 from collections.abc import Callable, Coroutine
 from pathlib import Path
 
@@ -58,6 +62,27 @@ def test_qmp_shutdown_fails_waits_at_once(
         asyncio.run(asyncio.wait_for(scenario(), 15))
 
 
+def test_a_failure_keeps_the_rest_of_the_report(
+    tools: Tools, profile: Profile, tmp_path: Path, script: Callable[..., None]
+) -> None:
+    """The line that fails a wait is often the first of a report the guest is
+    still printing, and the log keeps the rest of it."""
+    script(
+        ["out", "1> \r\n** exception error: bad argument\r\n"],
+        ["sleep", 0.2],
+        ["out", "     called as lists:keyfind(encoding, 1, {error,terminated})\r\n"],
+        ["hang"],
+    )
+
+    async def scenario() -> None:
+        async with Machine("m", profile, tmp_path / "m", tools, (r"\*\* exception",)) as machine:
+            await machine.console.wait("never")
+
+    with pytest.raises(ScenarioFailure, match=r"\*\* exception"):
+        asyncio.run(asyncio.wait_for(scenario(), 15))
+    assert b"{error,terminated}" in (tmp_path / "m" / "console.log").read_bytes()
+
+
 def test_cancellation_kills_the_guest(
     tools: Tools, profile: Profile, tmp_path: Path, script: Callable[..., None]
 ) -> None:
@@ -84,6 +109,66 @@ def test_cancellation_kills_the_guest(
     asyncio.run(asyncio.wait_for(scenario(), 15))
     assert pids
     assert not alive(pids[0])
+
+
+def test_a_failed_dial_is_snapshotted_before_the_guest_dies(
+    tools: Tools, profile: Profile, tmp_path: Path, script: Callable[..., None]
+) -> None:
+    """A scenario fails at the `NET_ERR` line itself, so the machine closes at
+    once. Its snapshot must still be written (W30: power-off killed QEMU first,
+    so a failing dial never left one)."""
+    script(["out", "NET_ERR|S0 {error,timeout}\r\n"], ["hang"])
+
+    async def scenario() -> None:
+        async with Machine("m", profile, tmp_path / "m", tools, ()) as machine:
+            await machine.console.wait(r"NET_ERR\|S0")
+            raise AssertionError("the dial failed")
+
+    with pytest.raises(AssertionError, match="the dial failed"):
+        asyncio.run(asyncio.wait_for(scenario(), 15))
+    state = json.loads((tmp_path / "m" / "net-state-1.json").read_text())
+    assert state["line"].startswith("NET_ERR|S0")
+    assert "error" not in state
+
+
+def timed_out(profile: Profile, tools: Tools, out: Path, *, stop: bool = False) -> None:
+    """A wait cut short by its own deadline, on a guest that says nothing more."""
+
+    async def scenario() -> None:
+        async with Machine("m", profile, out, tools, ()) as machine:
+            await machine.console.wait("up")
+            if stop:
+                assert machine._proc is not None
+                os.kill(machine._proc.pid, signal.SIGSTOP)
+            async with asyncio.timeout(0.2):
+                await machine.console.wait("never")
+
+    with pytest.raises(TimeoutError):
+        asyncio.run(asyncio.wait_for(scenario(), 30))
+
+
+def test_a_guest_that_went_quiet_is_examined(
+    tools: Tools, profile: Profile, tmp_path: Path, script: Callable[..., None]
+) -> None:
+    script(["out", "up\r\n"], ["hang"])
+    timed_out(profile, tools, tmp_path / "m")
+    state = json.loads((tmp_path / "m" / "freeze.json").read_text())
+    assert state["waiting_for"] == "'never'"
+    assert (state["doing"], state["answered_a_return"]) == ("idle", False)
+    assert "error" not in state
+
+
+def test_a_stuck_qemu_is_told_from_a_stuck_guest(
+    tools: Tools,
+    profile: Profile,
+    tmp_path: Path,
+    script: Callable[..., None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("chryso_testbed.machine.FREEZE_ANSWER", 0.3)
+    script(["out", "up\r\n"], ["hang"])
+    timed_out(profile, tools, tmp_path / "m", stop=True)
+    assert json.loads((tmp_path / "m" / "freeze.json").read_text())["doing"] == "qemu-stuck"
 
 
 def test_a_dead_qemu_fails_at_once(profile: Profile, tmp_path: Path) -> None:

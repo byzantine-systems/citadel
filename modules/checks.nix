@@ -28,7 +28,8 @@
         ${config.packages.abi-tool}/bin/gen-orchestrator-abi erlang ${dir}/erlang
         ${config.packages.abi-tool}/bin/gen-orchestrator-abi vectors ${dir}/vectors
       '';
-      # The orchestrator umbrella's test deps (PropEr, Snabbkaffe), exported by the
+      # The orchestrator umbrella's deps (telemetry, and PropEr and Snabbkaffe for
+      # tests), exported by the
       # rebar3_nix plugin (`rebar3 as test nix lock -o rebar-deps.nix` in apps/), so
       # nothing comes from Hex at build time.
       chrysoAppsDeps = import ../apps/rebar-deps.nix {
@@ -63,6 +64,7 @@
             ];
           };
           beamDeps = [
+            chrysoAppsDeps.telemetry
             chrysoAppsDeps.proper
             chrysoAppsDeps.snabbkaffe
           ];
@@ -724,15 +726,35 @@
           touch $out
         '';
 
+        # The clock fixture (B6.11) is in beam_test.elf, where images enable it
+        # by its magic, and in no shipped ELF: its section and storage must be
+        # absent from beam_server.elf and worker.elf. An image that does not
+        # patch it keeps the section zero (check-image.py untouched-sections).
+        clock-fixture-absent = pkgs.runCommand "chrysopolis-clock-fixture-absent" { } ''
+          nm=${chryso.llvm.libllvm}/bin/llvm-nm
+          $nm --defined-only ${config.packages.beam-zig}/bin/beam_test.elf | grep ' clock_fixture_config$' >/dev/null ||
+            { echo "clock-fixture-absent: beam_test.elf has no clock_fixture_config" >&2; exit 1; }
+          for elf in ${config.packages.beam-zig}/bin/beam_server.elf ${config.packages.beam-zig}/bin/worker.elf; do
+            # Defined symbols only: every beam_server carries the lifecycle's weak,
+            # undefined reference to clock_fixture_run, as for every fixture.
+            if $nm --defined-only "$elf" | grep -E ' (clock_fixture_config|clock_fixture_run)$' >/dev/null; then
+              echo "clock-fixture-absent: $elf carries the clock fixture" >&2
+              exit 1
+            fi
+          done
+          touch $out
+        '';
+
         # The worker negative controls stay out of every shipped worker.elf:
         # each flavour's marker is in its own worker and in no other build's.
         pool-nc-absent = pkgs.runCommand "chrysopolis-pool-nc-absent" { } ''
           nm=${chryso.llvm.libllvm}/bin/llvm-nm
-          markers='chryso_worker_skip_slot_check|chryso_worker_defect_stall_echo|chryso_worker_defect_idle_silent'
+          markers='chryso_worker_skip_slot_check|chryso_worker_defect_stall_echo|chryso_worker_defect_idle_silent|chryso_worker_defect_crash'
           for pair in \
             ${config.packages.beam-zig-pool-nc}:chryso_worker_skip_slot_check \
             ${config.packages.beam-zig-worker-stall_echo}:chryso_worker_defect_stall_echo \
-            ${config.packages.beam-zig-worker-idle_silent}:chryso_worker_defect_idle_silent; do
+            ${config.packages.beam-zig-worker-idle_silent}:chryso_worker_defect_idle_silent \
+            ${config.packages.beam-zig-worker-crash}:chryso_worker_defect_crash; do
             got=$($nm "''${pair%%:*}/bin/worker.elf" | grep -Eo " ($markers)$" | tr -d ' ' | sort | tr '\n' ' ')
             if [ "$got" != "''${pair##*:} " ]; then
               echo "pool-nc-absent: ''${pair%%:*} carries '$got', wanted ''${pair##*:}" >&2
@@ -841,6 +863,27 @@
               touch $out
             '';
 
+        # The orchestrator's config gate through its command line: the release
+        # escript with --orch-config, judged by what it leaves behind, over
+        # Hypothesis-drawn documents (nix/test-orch-config.py). The decoder
+        # and validate/1 themselves are prop_orch_config's.
+        orch-config-gate =
+          pkgs.runCommand "chrysopolis-orch-config-gate"
+            {
+              nativeBuildInputs = [
+                (pkgs.python3.withPackages (ps: [ ps.hypothesis ]))
+                pkgs.beamPackages.erlang
+              ];
+            }
+            ''
+              export HOME=$TMPDIR
+              python3 ${../nix/test-orch-config.py} ${../nix/orch-release.escript} ${../apps/rebar.config} \
+                ${config.packages.orchestrator-modules}/ebin \
+                ${config.packages.telemetry-modules} ${config.packages.core-modules} \
+                ${config.packages.abi-modules} ${config.packages.orchestrator-modules}
+              touch $out
+            '';
+
         # The negative control proves the smoke only if it differs from
         # pool-image in the one way intended: the same SDF, capacity manifest
         # and patched sections, and a worker.elf whose symbols differ by the
@@ -860,6 +903,29 @@
           missing=$(comm -23 real.sym control.sym)
           if [ "$extra" != chryso_worker_skip_slot_check ] || [ -n "$missing" ]; then
             echo "pool-nc-equivalence: worker symbols differ by '$extra' added and '$missing' missing" >&2
+            exit 1
+          fi
+          touch $out
+        '';
+
+        # The fault matrix's image differs from pool-image only by its worker:
+        # the same SDF, capacity manifest and image record, and a worker.elf
+        # whose symbols differ by the injector's marker alone.
+        pool-crash-equivalence = pkgs.runCommand "chrysopolis-pool-crash-equivalence" { } ''
+          set -euo pipefail
+          real=${config.packages.pool-image}
+          injector=${config.packages.pool-crash-image}
+          for file in system.sdf capacity.json image.json; do
+            cmp -s "$real/$file" "$injector/$file" ||
+              { echo "pool-crash-equivalence: $file differs between pool-image and pool-crash-image" >&2; exit 1; }
+          done
+          nm=${chryso.llvm.libllvm}/bin/llvm-nm
+          $nm -j ${config.packages.beam-zig}/bin/worker.elf | sort > real.sym
+          $nm -j ${config.packages.beam-zig-worker-crash}/bin/worker.elf | sort > injector.sym
+          extra=$(comm -13 real.sym injector.sym)
+          missing=$(comm -23 real.sym injector.sym)
+          if [ "$extra" != chryso_worker_defect_crash ] || [ -n "$missing" ]; then
+            echo "pool-crash-equivalence: worker symbols differ by '$extra' added and '$missing' missing" >&2
             exit 1
           fi
           touch $out

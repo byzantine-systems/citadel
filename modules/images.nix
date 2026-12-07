@@ -305,6 +305,10 @@
           # Enable the beam_test-only pool readiness fixture
           # (src/pd/test_support/pool_fixture.c) by patching its magic.
           poolFixture ? false,
+          # Enable the beam_test-only clock cost fixture
+          # (src/pd/test_support/clock_fixture.c) by patching its magic. Any
+          # profile: the timer PPC it times is in every topology.
+          clockFixture ? false,
           # Stage this worker.elf in place of beam-zig's, for the negative
           # control built without the worker's slot check. null stages the
           # shipped one.
@@ -316,6 +320,9 @@
         assert pkgs.lib.assertMsg (
           poolFixture -> pkgs.lib.hasSuffix "/beam_test.elf" beamElf
         ) "${imgName}: poolFixture is for test images (beam_test.elf) only";
+        assert pkgs.lib.assertMsg (
+          clockFixture -> pkgs.lib.hasSuffix "/beam_test.elf" beamElf
+        ) "${imgName}: clockFixture is for test images (beam_test.elf) only";
         assert pkgs.lib.assertMsg (
           (ertsArgs != null || arenaFixture != null) -> pkgs.lib.hasSuffix "/beam_test.elf" beamElf
         ) "${imgName}: ertsArgs and arenaFixture are for test images (beam_test.elf) only";
@@ -335,6 +342,7 @@
             spec = specFixture;
             command = commandFixture;
             pool = poolFixture;
+            clock = clockFixture;
             arena = arenaFixture;
             orch_boot =
               if orchBoot == null then
@@ -725,6 +733,12 @@
             section = ".pool_fixture_config";
             magic = "0x315849464c4f4f50";
           })}
+          # "CLOCKFX1" little-endian. The section exists only in beam_test.elf.
+          ${pkgs.lib.optionalString clockFixture (patchFixture {
+            owner = "fixture:clock";
+            section = ".clock_fixture_config";
+            magic = "0x3158464b434f4c43";
+          })}
           ${pkgs.lib.optionalString (orchBoot != null) (patchOrchBoot orchBoot)}
           ${pkgs.lib.optionalString (ertsArgs != null) (patchErtsArgs ertsArgs)}
           # "ARENAFX1" or "ARENADMP" little-endian. The section exists only in
@@ -867,13 +881,25 @@
       # from the same beams the disk carries (nix/orch-release.escript). Host
       # OTP is the OTP ERTS is cross-built from, so its kernel and stdlib are
       # the guest's.
+      # orchConfig is the orchestrator's settings as an attrset, rendered with
+      # builtins.toJSON and checked by the guest's own decoder and validate/1
+      # inside the escript, so a bad setting fails this build. An empty set
+      # passes no document, and orch.config is unchanged.
       mkOrchRelease =
-        { core, orchestrator }:
+        {
+          core,
+          orchestrator,
+          orchConfig ? { },
+        }:
+        let
+          document = pkgs.writeText "orch-config.json" (builtins.toJSON orchConfig);
+          flag = pkgs.lib.optionalString (orchConfig != { }) "--orch-config ${document}";
+        in
         pkgs.runCommand "chrysopolis-orch-release" { nativeBuildInputs = [ pkgs.beamPackages.erlang ]; } ''
           export HOME=$TMPDIR
           # The umbrella's relx declaration names what the orch role ships.
-          escript ${../nix/orch-release.escript} $out ${../apps/rebar.config} orch \
-            ${core} ${config.packages.abi-modules} ${orchestrator}
+          escript ${../nix/orch-release.escript} ${flag} $out ${../apps/rebar.config} orch \
+            ${config.packages.telemetry-modules} ${core} ${config.packages.abi-modules} ${orchestrator}
         '';
 
       # The FAT disk, as a function of the orchestrator's guest beams, so a
@@ -883,10 +909,11 @@
           name ? "chrysopolis-fat.img",
           core ? config.packages.core-modules,
           orchestrator ? config.packages.orchestrator-modules,
+          orchConfig ? { },
         }:
         let
           otp = "${pkgs.beamPackages.erlang}/lib/erlang";
-          release = mkOrchRelease { inherit core orchestrator; };
+          release = mkOrchRelease { inherit core orchestrator orchConfig; };
         in
         pkgs.runCommand name
           {
@@ -976,6 +1003,9 @@
             mcopy -i $part ${config.packages.abi-modules}/ebin/* ::/lib/chryso_abi/ebin/
             mmd -i $part ::/lib/chryso_orchestrator ::/lib/chryso_orchestrator/ebin
             mcopy -i $part ${orchestrator}/ebin/* ::/lib/chryso_orchestrator/ebin/
+            # telemetry, the orchestrator's one runtime dependency.
+            mmd -i $part ::/lib/telemetry ::/lib/telemetry/ebin
+            mcopy -i $part ${config.packages.telemetry-modules}/ebin/* ::/lib/telemetry/ebin/
 
             # A large inert read target for blk-fault-smoke. Small BEAM files
             # can cross the virtio block path before the coordinated fault
@@ -1087,6 +1117,60 @@
           });
         };
 
+        # Negative control for pool-drain-smoke: the drain gate opens on the
+        # fence alone (the worker took the DRAIN), not waiting for drained
+        # or an empty ledger, so the slot stops while its work still runs.
+        disk-nc-drain-fence-only = mkDisk {
+          name = "chrysopolis-fat-nc-drain-fence-only.img";
+          core = config.packages.core-modules.overrideAttrs (old: {
+            postPatch = (old.postPatch or "") + ''
+              substituteInPlace src/chryso_drain.erl --replace-fail \
+                '[F || F <- [fence, drained, ledger], maps:get(F, D) =/= known]' \
+                '[F || F <- [fence], maps:get(F, D) =/= known]'
+            '';
+          });
+        };
+
+        # Negative control for pool-fault-matrix-smoke: a faulted slot never
+        # asks the dispatcher to settle, so it commits a newer generation and
+        # the dispatcher learns of the fault only from the move, which answers
+        # a completion it had not read yet as unknown.
+        disk-nc-settle-skip = mkDisk {
+          name = "chrysopolis-fat-nc-settle-skip.img";
+          core = config.packages.core-modules.overrideAttrs (old: {
+            postPatch = (old.postPatch or "") + ''
+              substituteInPlace src/chryso_slot_life.erl --replace-fail \
+                'case Event =:= fault andalso (From =:= ready orelse From =:= draining) of' \
+                'case Event =:= never andalso (From =:= ready orelse From =:= draining) of'
+            '';
+          });
+        };
+
+        # Negative control for pool-reset-smoke: a restarted fleet adopts no
+        # slot, so the old incarnation is stopped and the workload forgotten.
+        disk-nc-reset-no-adopt = mkDisk {
+          name = "chrysopolis-fat-nc-reset-no-adopt.img";
+          core = config.packages.core-modules.overrideAttrs (old: {
+            postPatch = (old.postPatch or "") + ''
+              substituteInPlace src/chryso_slot_fleet.erl --replace-fail \
+                '    State =:= live orelse State =:= quarantined;' \
+                '    State =:= live andalso State =:= quarantined;'
+            '';
+          });
+        };
+
+        # Negative control for pool-hang-smoke: the slot lifecycle drops the
+        # operator's hang report, so the hung worker is never stopped.
+        disk-nc-hang-ignored = mkDisk {
+          name = "chrysopolis-fat-nc-hang-ignored.img";
+          core = config.packages.core-modules.overrideAttrs (old: {
+            postPatch = (old.postPatch or "") + ''
+              substituteInPlace src/chryso_slot_life.erl --replace-fail \
+                'L#{hung := true};' 'L;'
+            '';
+          });
+        };
+
         # Bring-up image (console + clock + heap, no ERTS).
         default = withImageTests (mkSel4Image {
           imgName = "sel4-beam-image";
@@ -1150,6 +1234,17 @@
           workerElf = "${config.packages.beam-zig-pool-nc}/bin/worker.elf";
         };
 
+        # The fault matrix's image: pool-image with a worker.elf whose workload
+        # 0xC0 traps when run and 0xC1 when offered (WORKER_DEFECT_CRASH), so
+        # pool-fault-matrix-smoke faults a slot at the point it names.
+        pool-crash-image = mkSel4Image {
+          imgName = "sel4-beam-pool-crash-image";
+          beamElf = "${config.packages.beam-zig}/bin/beam_test.elf";
+          profile = "pool";
+          poolFixture = true;
+          workerElf = "${config.packages.beam-zig-worker-crash}/bin/worker.elf";
+        };
+
         # The request smoke's negative control: pool-image with a beam_server
         # whose /dev/chrysopool publishes whatever generation a command names,
         # so pool-request-negative must see the stale publish answered ok.
@@ -1193,6 +1288,14 @@
             safeBelow = 62;
             version = 2;
           };
+        };
+
+        # The clock cost measurement (B6.11): test-image with the clock fixture,
+        # which times the timer PPC against the counter before ERTS starts.
+        clock-measure-image = mkSel4Image {
+          imgName = "sel4-beam-clock-measure-image";
+          beamElf = "${config.packages.beam-zig}/bin/beam_test.elf";
+          clockFixture = true;
         };
 
         # The arena measurement. arena-zero-image runs the zero fixture, which
@@ -1363,6 +1466,17 @@
           profile = "pool";
           poolFixture = true;
         };
+        # The clock fixture is a beam_test.elf affordance on any profile.
+        assert refused {
+          beamElf = production;
+          clockFixture = true;
+        };
+        assert builtins.isString
+          (mkSel4Image {
+            imgName = "control-clock";
+            beamElf = testElf;
+            clockFixture = true;
+          }).drvPath;
         assert builtins.isString
           (mkSel4Image {
             imgName = "control-pool";

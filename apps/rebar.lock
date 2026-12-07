@@ -1,1 +1,8 @@
-[].
+{"1.2.0",
+[{<<"telemetry">>,{pkg,<<"telemetry">>,<<"1.4.3">>},0}]}.
+[
+{pkg_hash,[
+ {<<"telemetry">>, <<"D0333FA869361E6833D6FF8E806FF4D8553FE1332FCCE0AF86C7381951A1DC2F">>}]},
+{pkg_hash_ext,[
+ {<<"telemetry">>, <<"17A63581CF2E832A238287F5FE6811E8CA1F333249F1376AD653164A3C4770D4">>}]}
+].

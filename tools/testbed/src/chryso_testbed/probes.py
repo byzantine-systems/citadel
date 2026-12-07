@@ -50,6 +50,13 @@ async def call(machine: Machine, expression: str, expect: str) -> Hit:
     return await machine.console.wait(expect, since=mark)
 
 
+async def preload_orchestrator(machine: Machine) -> None:
+    """Load the orchestrator's code now, while the disk is there: a fuzz step
+    may need it after Root has given up on the block driver."""
+    async with asyncio.timeout(120):
+        await call(machine, "chryso_orch:preload(boot).", r"BOOT_ORCH_LOADED\|ok")
+
+
 async def settle(machine: Machine, seconds: float) -> None:
     """Let `seconds` pass with every failure pattern and QMP event still
     armed: a wait that cannot match, bounded by the window. A failure during
@@ -77,6 +84,14 @@ def require_absent(machine: Machine, pattern: str, why: str) -> None:
 def require_present(machine: Machine, text: str, why: str) -> None:
     if text.encode() not in machine.console.text():
         raise machine.console.fail(f"{why}: {text!r} never appeared")
+
+
+def require_before(machine: Machine, text: str, hit: Hit, why: str) -> None:
+    """`text` appeared, and began before `hit` did."""
+    at = machine.console.text().find(text.encode())
+    if not 0 <= at < hit.start:
+        where = "never appeared" if at < 0 else f"appeared after {hit.text!r}"
+        raise machine.console.fail(f"{why}: {text!r} {where}")
 
 
 # --- host-side TCP peers ---------------------------------------------------------

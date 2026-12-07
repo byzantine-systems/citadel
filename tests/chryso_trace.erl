@@ -122,4 +122,5 @@ event(9) -> "mem_brk";
 event(10) -> "mem_mmap";
 event(11) -> "mem_munmap";
 event(12) -> "mem_mprotect";
+event(13) -> "preempt";
 event(N) -> integer_to_list(N).

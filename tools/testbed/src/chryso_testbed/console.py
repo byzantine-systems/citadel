@@ -20,6 +20,7 @@ scenario sends.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import re
 from bisect import bisect_left
 from collections.abc import AsyncIterator, Callable, Iterable
@@ -200,6 +201,19 @@ class Console:
         async with self._changed:
             await self._changed.wait_for(lambda: len(self._log) > pos or self._closed)
         return len(self._log) > pos
+
+    async def settle(self, quiet: float, limit: float) -> None:
+        """Return once no byte has arrived for `quiet` seconds, the console
+        closed, or `limit` seconds passed, whichever comes first."""
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(limit):
+                while True:
+                    try:
+                        async with asyncio.timeout(quiet):
+                            if not await self._grown(len(self._log)):
+                                return
+                    except TimeoutError:
+                        return
 
     def fail(self, message: str) -> ScenarioFailure:
         return ScenarioFailure(f"{message}\n--- console tail ---\n{self.tail()}")

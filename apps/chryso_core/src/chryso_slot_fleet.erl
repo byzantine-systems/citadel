@@ -15,10 +15,24 @@ states, so the fleet keeps no second copy that could disagree with them:
   `conflict`. No free slot is `no_slot`.
 - ownership (L4): a workload owns at most one slot, read from the slots.
 - the disruption budget: `{release, Workload}` is admitted only while
-  `chryso_budget:allowed/5` (over the ready and draining slots) leaves room.
+  `chryso_budget:allowed/5` (over the ready, draining and stopping slots)
+  leaves room, so `draining + stopping` never exceeds the cap (law G2).
+- `{drain_complete, K, G}` (from the dispatcher) reaches only a slot that is
+  draining at `G`.
   Two releases can therefore depend on their order, which is the one way
   slots are coupled (law L2's witness pair).
 - `{reclaim, K}` reaches only a quarantined slot.
+- `{hung, K, G}` (from the pool operator) reaches only a slot ready at `G`.
+- the poison budget (law P1): a workload whose slots were quarantined
+  `poison_budget` times is refused `poisoned` by `assign` until
+  `{pardon, Workload}`, so one bad assignment cannot quarantine every slot
+  in turn. The tally counts the fleet's own moves into `quarantined`.
+- adoption (law R1): a fleet starts with every slot unassigned. Its first
+  readable snapshot tells each slot the workload its identity names, when
+  Root's row shows that commit live or quarantined (a stopped slot's
+  identity is history: the workload may have moved since). A workload named
+  by two slots is adopted by the lower only, so ownership stays unique
+  (L4).
 
 | Input | Goes to |
 |---|---|
@@ -34,6 +48,11 @@ Laws (`prop_slot_fleet`), each with the planted defect that breaks it:
 - L4: no workload owns two slots (an assign admitted for a placed workload)
 - L8: an assign goes to the lowest unassigned slot of its class (the
   highest taken instead)
+- P1: no workload is placed again once its slots were quarantined
+  `poison_budget` times, until pardoned (the tally never consulted)
+- R1: after adoption no workload owns two slots, and every adopted slot's
+  owner is the workload its identity named at the generation Root shows
+  live or quarantined (a stopped slot adopted)
 """.
 -behaviour(chryso_reconciler).
 
@@ -48,7 +67,9 @@ lifecycle config and the disruption budgets.
 -type params() :: #{
     classes := [non_neg_integer()],
     life := chryso_slot_life:config(),
-    budgets := [map()]
+    budgets := [map()],
+    %% Quarantines of one workload's slots before it is refused (default 2).
+    poison_budget => pos_integer() | infinity
 }.
 
 -doc "The fleet.".
@@ -57,12 +78,15 @@ lifecycle config and the disruption budgets.
     slots := #{non_neg_integer() => chryso_slot_life:life()},
     budgets := chryso_budget:budgets(),
     now := non_neg_integer(),
-    unreadable := boolean()
+    unreadable := boolean(),
+    adopted := boolean(),
+    poison := #{term() => non_neg_integer()},
+    poison_budget := pos_integer() | infinity
 }.
 
 -doc "Build the fleet from validated params.".
 -spec init(term()) -> {ok, model()} | {error, {bad_config, atom()}}.
-init(#{classes := Classes, life := Life, budgets := Budgets}) when
+init(#{classes := Classes, life := Life, budgets := Budgets} = Params) when
     is_list(Classes), Classes =/= []
 ->
     case chryso_budget:new(Budgets) of
@@ -74,7 +98,10 @@ init(#{classes := Classes, life := Life, budgets := Budgets}) when
                 slots => Slots,
                 budgets => B,
                 now => 0,
-                unreadable => true
+                unreadable => true,
+                adopted => false,
+                poison => #{},
+                poison_budget => maps:get(poison_budget, Params, 2)
             }};
         {error, _} ->
             {error, {bad_config, budgets}}
@@ -84,6 +111,11 @@ init(_) ->
 
 -doc "Absorb a snapshot: each slot gets its own part.".
 -spec observe(term(), model()) -> model().
+observe(#{slots := Facts, fence := Fence} = Snapshot, #{adopted := false} = M) when
+    is_list(Facts), Fence =/= none
+->
+    %% The first snapshot with Root's page read: adopt, then observe.
+    observe(Snapshot, adopt(Facts, M#{adopted := true}));
 observe(#{slots := Facts, fence := Fence}, #{slots := Slots} = M) when is_list(Facts) ->
     Parts = maps:from_list([{K, F} || #{slot := K} = F <- Facts]),
     Slots1 = maps:map(
@@ -100,20 +132,62 @@ observe(#{slots := Facts, fence := Fence}, #{slots := Slots} = M) when is_list(F
         end,
         Slots
     ),
-    M#{slots := Slots1, unreadable := false};
+    tally(Slots, M#{slots := Slots1, unreadable := false});
 observe(_Unreadable, #{slots := Slots} = M) ->
     Unknown = {observed, #{root => unknown, worker => unknown, fence => none}},
     M#{slots := maps:map(fun(_, L) -> feed(Unknown, L) end, Slots), unreadable := true}.
 
+%% Each slot whose identity names a commit Root shows live or quarantined
+%% is told its workload, lowest slot first, each workload once.
+adopt(Facts, #{slots := Slots} = M) ->
+    Named = lists:sort([
+        {K, W}
+     || #{slot := K, identity := #{generation := G, workload := W}, root := Root} <- Facts,
+        is_map_key(K, Slots),
+        adoptable(Root, G)
+    ]),
+    {_, Slots1} = lists:foldl(
+        fun({K, W}, {Taken, Acc}) ->
+            case sets:is_element(W, Taken) of
+                true -> {Taken, Acc};
+                false -> {sets:add_element(W, Taken), Acc#{K := feed({adopt, W}, maps:get(K, Acc))}}
+            end
+        end,
+        {sets:new([{version, 2}]), Slots},
+        Named
+    ),
+    M#{slots := Slots1}.
+
+adoptable(#{state := State, slot_generation := G}, G) ->
+    State =:= live orelse State =:= quarantined;
+adoptable(_Root, _G) ->
+    false.
+
+%% Counts each owner whose slot moved into quarantined since Before.
+tally(Before, #{slots := After, poison := Poison} = M) ->
+    Hit = [
+        Owner
+     || K := L <- After,
+        chryso_slot_life:phase(L) =:= quarantined,
+        chryso_slot_life:phase(maps:get(K, Before)) =/= quarantined,
+        Owner <- [chryso_slot_life:owner(L)],
+        Owner =/= none
+    ],
+    M#{poison := lists:foldl(fun(W, P) -> P#{W => maps:get(W, P, 0) + 1} end, Poison, Hit)}.
+
 -doc "Absorb a tick or an input for one slot.".
 -spec event(term(), model()) -> model().
 event({tick, Now}, #{slots := Slots, now := Then} = M) ->
-    M#{slots := maps:map(fun(_, L) -> feed({tick, Now}, L) end, Slots), now := max(Now, Then)};
+    tally(Slots, M#{
+        slots := maps:map(fun(_, L) -> feed({tick, Now}, L) end, Slots), now := max(Now, Then)
+    });
 event({to, K, Input}, #{slots := Slots} = M) ->
     case Slots of
-        #{K := L} -> M#{slots := Slots#{K := feed(Input, L)}};
+        #{K := L} -> tally(Slots, M#{slots := Slots#{K := feed(Input, L)}});
         #{} -> M
     end;
+event({pardon, W}, #{poison := Poison} = M) ->
+    M#{poison := maps:remove(W, Poison)};
 event(_Other, M) ->
     M.
 
@@ -187,6 +261,9 @@ kind({tick, _}) -> tick;
 kind({to, _, {assign, _}}) -> intent;
 kind({to, _, release}) -> intent;
 kind({to, _, reclaim}) -> intent;
+kind({pardon, _}) -> intent;
+kind({to, _, {drain_complete, _}}) -> intent;
+kind({to, _, {hung, _}}) -> intent;
 kind({to, _, {deadline, _}}) -> deadline;
 kind({to, _, _}) -> reply.
 
@@ -206,18 +283,12 @@ Validate an intent against the slots' own states: placement, ownership,
 the disruption budget and reclaim.
 """.
 -spec admit(term(), model()) -> {ok, term(), [term()]} | {error, atom()}.
-admit({assign, Workload, Class}, #{classes := Classes, slots := Slots}) ->
+admit({assign, Workload, Class}, #{classes := Classes, slots := Slots} = M) ->
     case maps:get(Workload, owners_of(Slots), none) of
         none ->
-            Free = [
-                K
-             || K := C <- Classes,
-                C =:= Class,
-                chryso_slot_life:phase(maps:get(K, Slots)) =:= unassigned
-            ],
-            case lists:sort(Free) of
-                [] -> {error, no_slot};
-                [K | _] -> {ok, {assigned, K}, [{to, K, {assign, Workload}}]}
+            case poisoned(Workload, M) of
+                true -> {error, poisoned};
+                false -> place(Workload, Class, Classes, Slots)
             end;
         K ->
             case maps:get(K, Classes) of
@@ -225,6 +296,8 @@ admit({assign, Workload, Class}, #{classes := Classes, slots := Slots}) ->
                 _ -> {error, conflict}
             end
     end;
+admit({pardon, Workload}, _M) ->
+    {ok, pardoned, [{pardon, Workload}]};
 admit({release, Workload}, #{slots := Slots, budgets := Budgets, now := Now}) ->
     case maps:get(Workload, owners_of(Slots), none) of
         none ->
@@ -234,7 +307,8 @@ admit({release, Workload}, #{slots := Slots, budgets := Budgets, now := Now}) ->
                 ready ->
                     Phases = [chryso_slot_life:phase(L) || _ := L <- Slots],
                     Ready = length([x || ready <- Phases]),
-                    Disrupting = length([x || draining <- Phases]),
+                    %% A stopping slot is still being disrupted (law G2).
+                    Disrupting = length([x || P <- Phases, P =:= draining orelse P =:= stopping]),
                     Total = Ready + Disrupting,
                     case chryso_budget:allowed(Budgets, Total, Disrupting, 0, Now) of
                         0 -> {error, budget};
@@ -243,6 +317,28 @@ admit({release, Workload}, #{slots := Slots, budgets := Budgets, now := Now}) ->
                 _ ->
                     {error, not_ready}
             end
+    end;
+admit({drain_complete, K, G}, #{slots := Slots}) ->
+    %% The dispatcher's word that slot K's drain gate opened at G.
+    case Slots of
+        #{K := L} ->
+            case {chryso_slot_life:phase(L), chryso_slot_life:generation(L)} of
+                {draining, G} -> {ok, ok, [{to, K, {drain_complete, G}}]};
+                _ -> {error, not_draining}
+            end;
+        #{} ->
+            {error, unknown_slot}
+    end;
+admit({hung, K, G}, #{slots := Slots}) ->
+    %% The operator's word that slot K's worker hangs at G.
+    case Slots of
+        #{K := L} ->
+            case {chryso_slot_life:phase(L), chryso_slot_life:generation(L)} of
+                {ready, G} -> {ok, ok, [{to, K, {hung, G}}]};
+                _ -> {error, not_ready}
+            end;
+        #{} ->
+            {error, unknown_slot}
     end;
 admit({reclaim, K}, #{slots := Slots}) ->
     case Slots of
@@ -256,6 +352,25 @@ admit({reclaim, K}, #{slots := Slots}) ->
     end;
 admit(_Intent, _Model) ->
     {error, bad_intent}.
+
+%% The lowest unassigned slot of Class (law L8).
+place(Workload, Class, Classes, Slots) ->
+    Free = [
+        K
+     || K := C <- Classes,
+        C =:= Class,
+        chryso_slot_life:phase(maps:get(K, Slots)) =:= unassigned
+    ],
+    case lists:sort(Free) of
+        [] -> {error, no_slot};
+        [K | _] -> {ok, {assigned, K}, [{to, K, {assign, Workload}}]}
+    end.
+
+%% Whether Workload's slots were quarantined poison_budget times (law P1).
+poisoned(_Workload, #{poison_budget := infinity}) ->
+    false;
+poisoned(Workload, #{poison := Poison, poison_budget := Budget}) ->
+    maps:get(Workload, Poison, 0) >= Budget.
 
 -doc "Every slot's lifecycle.".
 -spec slots(model()) -> #{non_neg_integer() => chryso_slot_life:life()}.

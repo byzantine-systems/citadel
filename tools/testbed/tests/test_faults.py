@@ -15,6 +15,7 @@ state they need instead of waiting for it. Each caught a planted defect:
 | a reset keeps Root's budgets or the armed fault | test_a_reset_forgets_root_and_keeps_the_disk |
 | a crashed write leaves its file held | test_a_crashed_write_changes_only_its_file |
 | a crashed rewrite may read as anything | test_a_crashed_write_changes_only_its_file |
+| a torn file may be absent only if it existed | test_a_crashed_write_changes_only_its_file |
 | a reset is offered on a damaged volume | test_steer.test_no_reset_is_offered_on_a_damaged_volume |
 | the rename scenario aims at a held target | test_steer.test_the_rename_scenario_moves_... |
 | a rename leaves its source held | test_a_renamed_file_reads_under_its_new_name |
@@ -48,6 +49,9 @@ state they need instead of waiting for it. Each caught a planted defect:
 | a want without a status page commands | test_without_a_status_page_nothing_is_known_or_commanded |
 | a want of blk dirties FatFs's window | test_a_want_commutes_with_what_a_restart_commutes_with |
 | a reset keeps the wants | test_a_reset_forgets_every_want |
+| blk check ignores the window (W32) | test_blk_check_takes_errors_only_on_a_suspect_window |
+| blk check takes any error | test_blk_check_takes_errors_only_on_a_suspect_window |
+| a halt disarms the storage fault | test_a_halt_commutes_with_storage_and_network_steps |
 
 The pre-split model ran in lockstep with this one before it was deleted.
 """
@@ -57,7 +61,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Final, Literal, get_args
+from typing import Final, Literal, NamedTuple, get_args
 
 import pytest
 from hypothesis import event, find, given, settings
@@ -109,6 +113,7 @@ from chryso_testbed.faults import (
 )
 from chryso_testbed.inject import (
     absorb_outcome,
+    answered,
     boot_outcome,
     condition_outcome,
     decision,
@@ -130,6 +135,7 @@ from chryso_testbed.outcomes import (
     Status,
     render,
 )
+from chryso_testbed.steer import enabled, offers
 
 BUDGET: Final = 3
 # Outcomes for steps whose model admits anything.
@@ -430,7 +436,10 @@ def test_a_crashed_write_changes_only_its_file(
     model: Model, file: int, seed: int, after: int
 ) -> None:
     """A crash mid-rewrite tears only its own file, which then reads as before,
-    empty (differs) or whole with the new seed, and nothing else."""
+    empty (differs) or whole with the new seed, and nothing else. The file
+    may be missing afterwards only if it was absent before: a first put cut
+    early leaves no entry, a rewrite always leaves one (the state machine
+    found the two swapped, on QEMU)."""
     was = model.storage.file(file)
     crashed = model.after(
         CrashPut(kind="crash-put", file=file, seed=seed, after_ms=after), Status.OK
@@ -449,6 +458,13 @@ def test_a_crashed_write_changes_only_its_file(
         assert crashed.expect(Get(kind="get", file=file)) == expect(
             before[was.at], Status.DIFFERS, Seed(seed)
         )
+        for change in (
+            Remove(kind="remove", file=file),
+            Overwrite(kind="overwrite", file=file, seed=seed),
+        ):
+            allowed = crashed.expect(change)
+            assert (Status.ENOENT in allowed) == (was.at == "absent"), (change, allowed)
+            event(f"torn from {was.at}")
 
 
 # --- storage -------------------------------------------------------------------------
@@ -504,6 +520,7 @@ def test_a_dirty_window_may_fail_any_volume_step(
 
 
 regions: st.SearchStrategy[Region] = st.sampled_from(["data", "fat", "entry"])
+operations: st.SearchStrategy[Literal["read", "write"]] = st.sampled_from(["read", "write"])
 
 
 @given(model=states(), file=files, region=regions, target=files, once=st.booleans())
@@ -1332,6 +1349,29 @@ def test_service_is_confirmed_where_the_model_says_running(model: Model, step: S
             assert confirmed is None
 
 
+@given(model=states())
+def test_blk_check_takes_errors_only_on_a_suspect_window(model: Model) -> None:
+    """The interpreter's blk service check takes a read's `error` as an
+    answer exactly when the model holds FatFs's window suspect, and in every
+    such state the model itself allows a get to fail with `eio`, which is why
+    an error there says nothing against the driver (W32). `ok` always shows
+    service and a dead probe never does."""
+    suspect = model.storage.suspect
+    event(f"suspect {suspect}")
+    assert answered("ok", suspect=suspect)
+    assert not answered("EXIT", suspect=suspect)
+    assert answered("error", suspect=suspect) == suspect
+    if suspect:
+        for f in range(FILES):
+            allowed = model.expect(Get(kind="get", file=f))
+            assert allowed.anything or Status.EIO in allowed.values
+
+
+def test_a_suspect_window_is_reachable() -> None:
+    """The law above is not vacuous: a simulated run reaches a dirty window."""
+    assert find(states(), lambda model: model.storage.suspect).storage.suspect
+
+
 HALT: Final = Halt(kind="halt")
 boot_configs = st.one_of(
     st.none(),
@@ -1342,9 +1382,10 @@ boot_configs = st.one_of(
 
 
 @st.composite
-def booted_states(draw: st.DrawFn) -> Model:
-    """A reachable model on an image with a drawn boot request and BEAM spend."""
-    model = draw(states())
+def booted_states(draw: st.DrawFn, *, base: st.SearchStrategy[Model] | None = None) -> Model:
+    """A reachable model (from `base`, `states()` by default) on an image with
+    a drawn boot request and BEAM spend."""
+    model = draw(states() if base is None else base)
     orch = replace(
         model.orch,
         boot=draw(boot_configs),
@@ -1367,15 +1408,115 @@ def test_a_halt_resets_the_orchestrator_only(model: Model) -> None:
     assert after.net.key() == model.net.key()
 
 
-@given(model=booted_states(), data=st.data())
-def test_a_halt_commutes_with_storage_and_network_steps(model: Model, data: st.DataObject) -> None:
+#: The step classes the storage and network components own.
+COMPONENT_CLASSES: Final = (*STORAGE_CLASSES, *NET_CLASSES)
+#: The `steer.offers` families that draw those classes, by name.
+COMPONENT_FAMILIES: Final = frozenset(
+    {
+        "put",
+        "get",
+        "overwrite",
+        "remove",
+        "rename",
+        "arm",
+        "corrupt",
+        "disarm",
+        "ping",
+        "unplug",
+        "pause",
+    }
+)
+
+
+@st.composite
+def steered_states(draw: st.DrawFn, *, max_steps: int = 12) -> Model:
+    """A reachable model built from the model's own offers. Each step is one
+    that can matter from the state before it and each outcome one the model
+    allows, so nothing is discarded. `states()` reaches as far through schema
+    strategies, which reject most of their draws (`filter_too_much`)."""
+    model = Model.start(BUDGET)
+    for _ in range(draw(st.integers(0, max_steps))):
+        model = draw(advanced(model, enabled(model)))
+    return model
+
+
+@st.composite
+def advanced(draw: st.DrawFn, model: Model, steps: st.SearchStrategy[Step]) -> Model:
+    """`model` after one step from `steps` and an outcome the model allows."""
+    step = draw(steps)
+    return model.after(step, draw(outcome(model.expect(step))))
+
+
+def component_steps(model: Model) -> st.SearchStrategy[Step]:
+    """A storage or network step that can matter from `model`."""
+    return st.one_of(
+        [strategy for name, strategy in offers(model).items() if name in COMPONENT_FAMILIES]
+    )
+
+
+class Paired(NamedTuple):
+    """A model with no driver recovering, a component step and an outcome the
+    model allows for it."""
+
+    model: Model
+    step: Step
+    seen: Outcome
+
+
+def steps_on(file: int) -> st.SearchStrategy[Step]:
+    """Workload steps that touch `file`."""
+    seeds = st.integers(0, 255)
+    return st.one_of(
+        st.builds(Put, kind=st.just("put"), file=st.just(file), seed=seeds),
+        st.builds(Overwrite, kind=st.just("overwrite"), file=st.just(file), seed=seeds),
+        st.builds(Get, kind=st.just("get"), file=st.just(file)),
+        st.builds(Remove, kind=st.just("remove"), file=st.just(file)),
+        st.builds(Rename, kind=st.just("rename"), src=st.just(file), dst=files),
+    )
+
+
+@st.composite
+def paired(draw: st.DrawFn) -> Paired:
+    """Each part drawn from the one before it, so the case replays whole.
+
+    Half the cases hold a file, aim a fault at it and step on it or on what
+    else can matter: the class where a halt that touched storage would show,
+    which steered runs alone reach in about one case in a hundred."""
+    model = draw(booted_states(base=steered_states()))
+    steps = component_steps(model)
+    if draw(st.booleans()):
+        file = draw(files)
+        if (held := holding(model, file, draw(st.integers(0, 255)))) is not None:
+            model = with_fault(
+                held, draw(operations), draw(regions), file, once=draw(st.booleans())
+            )
+            steps = steps_on(file) | component_steps(model)
+    model = settled(model)
+    step = draw(steps)
+    return Paired(model, step, draw(outcome(model.expect(step))))
+
+
+@given(case=paired())
+def test_a_halt_commutes_with_storage_and_network_steps(case: Paired) -> None:
     """Law 10: the BEAM's restart touches no driver and no file, so a halt
     commutes with what the storage and network components own."""
-    model = settled(model)
-    step = data.draw(st.one_of(storage_steps, net_steps))
-    seen = data.draw(outcome(model.expect(step)))
-    (halted,) = model.expect(HALT).values
-    assert commutes(model, HALT, halted, step, seen)
+    event(type(case.step).__name__)
+    (halted,) = case.model.expect(HALT).values
+    assert commutes(case.model, HALT, halted, case.step, case.seen)
+
+
+@given(case=paired())
+def test_paired_steps_are_component_steps(case: Paired) -> None:
+    """A generator self-check. The families named in COMPONENT_FAMILIES draw only
+    storage and network steps."""
+    assert isinstance(case.step, COMPONENT_CLASSES)
+
+
+@pytest.mark.parametrize("cls", COMPONENT_CLASSES, ids=lambda c: c.__name__)
+def test_paired_reaches_every_component_class(cls: type[Step]) -> None:
+    """A generator self-check. Every class the law speaks of is drawn, a disarm
+    included, which needs a fault armed by an earlier steered step."""
+    find(paired(), lambda case: isinstance(case.step, cls))
 
 
 @given(

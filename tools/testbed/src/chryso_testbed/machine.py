@@ -42,8 +42,9 @@ from typing import Final, Self
 import structlog
 from qemu.qmp import EventListener, QMPClient
 
+from chryso_testbed import freeze, netqueues
 from chryso_testbed.blkdebug import PLAN, RUNTIME, Plan, SectorError
-from chryso_testbed.console import Console
+from chryso_testbed.console import Console, ScenarioFailure
 
 log = structlog.get_logger(__name__)
 LOAD_ADDRESS: Final = "0x70000000"
@@ -114,14 +115,36 @@ def drive(profile: Profile, overlay: Path, log: Path | None = None) -> list[str]
     return [arg for n in nodes for arg in ("-blockdev", json.dumps(n))]
 
 
+#: How long power-off waits for a failed dial's network snapshot, in seconds.
+NET_SETTLE: Final = 5.0
+#: Between a snapshot's two readings of the net queues, in seconds.
+NET_REREAD: Final = 0.25
+
+#: How long a frozen guest's examination may take, in seconds, and how long
+#: QEMU has to answer QMP before it counts as stuck itself.
+FREEZE_LIMIT: Final = 60.0
+FREEZE_ANSWER: Final = 5.0
+FREEZE_SAMPLES: Final = 20
+#: Set to also save the guest's RAM (1.5 GiB) into the work directory.
+FREEZE_DUMP: Final = "CHRYSO_FREEZE_DUMP"
+#: After a scenario failure, the console is kept until it is quiet this long,
+#: in seconds, or for at most the drain, so the guest's report arrives whole.
+FAILURE_QUIET: Final = 0.3
+FAILURE_DRAIN: Final = 3.0
+
+#: The board and CPU every machine boots (argv); measurements record them.
+MACHINE: Final = "virt,virtualization=on"
+CPU: Final = "cortex-a53"
+
+
 def argv(
     tools: Tools, profile: Profile, disk: Path, qmp: Path, log: Path | None = None
 ) -> list[str]:
     netdev = f"user,id={NETDEV}" + "".join(f",hostfwd=tcp::{h}-:{g}" for h, g in profile.hostfwd)
     return [
         tools.qemu,
-        "-machine", "virt,virtualization=on",
-        "-cpu", "cortex-a53",
+        "-machine", MACHINE,
+        "-cpu", CPU,
         "-m", "size=2G",
         "-device", f"loader,file={profile.image / 'sel4-beam.img'},addr={LOAD_ADDRESS},cpu-num=0",
         "-global", "virtio-mmio.force-legacy=false",
@@ -168,6 +191,10 @@ class Machine:
         self._armed: str | None = None
         self._arms = itertools.count(1)
         self._nbd: str | None = None
+        # How far the network watch has got, and the watch (`_watch_net`).
+        self._net_done = self.console.mark()
+        self._net_step = asyncio.Event()
+        self._net_watch: asyncio.Task[None] | None = None
         # Disk images and logs go under workdir, never /tmp, which may be RAM.
         # Only the sockets get a short private directory there, since a unix
         # socket path must fit in 108 bytes and a Nix output path can exceed it.
@@ -209,7 +236,18 @@ class Machine:
         error: BaseException | None,
         trace: TracebackType | None,
     ) -> None:
-        await self.power_off()
+        try:
+            # A deadline cut a console wait short, so the guest may be frozen.
+            if isinstance(error, TimeoutError | asyncio.CancelledError) and (
+                waited := self.console.interrupted
+            ):
+                await self._examine(waited)
+            # A failure line is often the first of a report the guest is still
+            # printing, so the rest is kept before the guest stops.
+            elif isinstance(error, ScenarioFailure):
+                await self.console.settle(FAILURE_QUIET, FAILURE_DRAIN)
+        finally:
+            await self.power_off()
 
     async def start(self) -> None:
         self._scratch.mkdir(parents=True, exist_ok=True)
@@ -237,6 +275,9 @@ class Machine:
         self._tasks.append(asyncio.create_task(self.console.pump(stdout)))
         await self._connected(self._proc)
         self._tasks.append(asyncio.create_task(self._watch()))
+        self._net_watch = asyncio.create_task(self._watch_net())
+        self._net_watch.add_done_callback(lambda _: self._net_step.set())
+        self._tasks.append(self._net_watch)
 
     async def _connected(self, proc: asyncio.subprocess.Process) -> None:
         """Wait for QEMU's QMP connection, failing at once if QEMU exits first."""
@@ -271,6 +312,156 @@ class Machine:
                     log.warning("qmp.fatal", machine=self.name, qmp_event=event["event"])
                     await self.console.report(f"QEMU {event['event']} {event.get('data', {})}")
                     return
+
+    async def _watch_net(self) -> None:
+        """Keep QEMU's view of the network when a guest dial ends (W30).
+
+        Each `NET_ERR|` line, and the first `NET_OK|` as the control, gets a
+        `net-state-<n>.json` in the work directory: the virtio-net device's
+        virtqueues (what the driver made available against what the device
+        used), slirp's connection table, and every sDDF net queue's header
+        at every hop (`sddf_queues`). QMP reads change no
+        packet's timing, which a capture does. Diagnostic only: it never
+        fails a run, and ends with the console. A snapshot whose QMP reads
+        fail is written with the error instead, and the watch goes on, so a
+        missing file never stands for a missing failure.
+        """
+        seen_ok = False
+        taken = itertools.count(1)
+        with contextlib.suppress(Exception):
+            while True:
+                hit = await self.console.wait(r"NET_(?:OK|ERR)\|[^\r\n]*", since=self._net_done)
+                ok = hit.text.startswith("NET_OK")
+                if ok and seen_ok:
+                    self._net_done = self.console.at(hit.end)
+                    self._net_step.set()
+                    continue
+                seen_ok = seen_ok or ok
+                try:
+                    state = await self.net_state()
+                except Exception as err:  # recorded, not raised (see the docstring)
+                    state = {"error": repr(err)}
+                path = self.workdir / f"net-state-{next(taken)}.json"
+                path.write_text(json.dumps({"line": hit.text, **state}, indent=1, default=str))
+                self._net_done = self.console.at(hit.end)
+                self._net_step.set()
+
+    async def _net_settled(self) -> None:
+        """Wait, bounded, until every `NET_ERR` line printed has its snapshot.
+        A scenario fails at that line, so without this the guest is killed
+        before the watch can read anything."""
+        watch = self._net_watch
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(NET_SETTLE):
+                while (
+                    watch is not None
+                    and not watch.done()
+                    and self.console.search(r"NET_ERR\|", self._net_done) is not None
+                ):
+                    self._net_step.clear()
+                    await self._net_step.wait()
+
+    async def net_state(self) -> dict[str, object]:
+        """QEMU's virtio-net virtqueues and slirp's sockets, from QMP."""
+        devices = await self.qmp.execute("x-query-virtio")
+        if not isinstance(devices, list):
+            return {"devices": devices}
+        paths = [
+            d["path"] for d in devices if isinstance(d, dict) and d.get("name") == "virtio-net"
+        ]
+        if not paths:
+            return {"devices": devices}
+        path = paths[0]
+        # Not x-query-virtio-status: on this virtio-mmio net device QEMU 11.1.2
+        # aborts in its QAPI output visitor (visit_start_struct assertion).
+        queues = [
+            await self.qmp.execute("x-query-virtio-queue-status", {"path": path, "queue": q})
+            for q in (0, 1)
+        ]
+        usernet = await self.qmp.execute("human-monitor-command", {"command-line": "info usernet"})
+        # Two readings tell a stuck queue from a slow one.
+        first = await self.sddf_queues()
+        await asyncio.sleep(NET_REREAD)
+        return {
+            "path": path,
+            "queues": queues,
+            "usernet": usernet,
+            "sddf": first,
+            "sddf_later": await self.sddf_queues(),
+            "host_load": os.getloadavg(),
+        }
+
+    async def _hmp(self, line: str) -> str:
+        return str(await self.qmp.execute("human-monitor-command", {"command-line": line}))
+
+    async def _examine(self, waited: str) -> None:
+        """Write what the guest is doing to `freeze.json`, one fact at a time,
+        so a read that hangs keeps the ones before it. Never fails a run."""
+        state: dict[str, object] = {"waiting_for": waited, "doing": "qemu-stuck"}
+        path = self.workdir / "freeze.json"
+        try:
+            async with asyncio.timeout(FREEZE_LIMIT):
+                async with asyncio.timeout(FREEZE_ANSWER):
+                    state["status"] = await self.qmp.execute("query-status")
+                await self._freeze_state(state)
+        except Exception as err:  # recorded, not raised: see the docstring
+            state["error"] = repr(err)
+        path.write_text(json.dumps(state, indent=1, default=str))
+        log.info("machine.examined", machine=self.name, doing=state["doing"], report=str(path))
+
+    async def _freeze_state(self, state: dict[str, object]) -> None:
+        state["doing"] = "unknown"
+        samples: list[freeze.Sample] = []
+        for _ in range(FREEZE_SAMPLES):
+            # A running CPU's program counter is stale in QEMU's copy.
+            async with self.paused():
+                samples.append(freeze.sample(await self._hmp("info registers")))
+            await asyncio.sleep(0.02)
+        state["doing"] = freeze.doing(samples)
+        state["samples"] = [f"{s.pc:#x} EL{s.el}" for s in samples]
+        for name, (address, count) in freeze.REGISTERS.items():
+            read = freeze.words(await self._hmp(f"xp /{count}wx {address:#x}"))
+            state[name] = [f"{w:#x}" for w in read]
+        if os.environ.get(FREEZE_DUMP):
+            start, size = freeze.RAM
+            ram = {"val": start, "size": size, "filename": str(self.workdir / "ram.bin")}
+            await self.qmp.execute("pmemsave", ram)
+        # Last, since it types at the guest. The events go to qemu.stderr.
+        printed = len(self.console.raw())
+        await self._trace(on=True)
+        await self.console.send("")
+        await asyncio.sleep(2)
+        await self._trace(on=False)
+        state["answered_a_return"] = len(self.console.raw()) > printed
+
+    async def _trace(self, *, on: bool) -> None:
+        for name in freeze.TRACES:
+            await self.qmp.execute("trace-event-set-state", {"name": name, "enable": on})
+
+    async def sddf_queues(self) -> dict[str, dict[str, int]]:
+        """Every pinned sDDF net queue's header, read from guest physical
+        memory at the address the image's `system.sdf` gives (`netqueues`),
+        one `pmemsave` each. A memory read changes no packet's timing. An
+        image with unpinned queues has none to read."""
+        sdf = self.profile.image / "system.sdf"
+        if not sdf.is_file():
+            return {}
+        placed = netqueues.queues(await asyncio.to_thread(sdf.read_text))
+        out = self.workdir / "netq.bin"
+        headers: dict[str, dict[str, int]] = {}
+        for queue, addr in sorted(placed.items()):
+            await self.qmp.execute(
+                "pmemsave", {"val": addr, "size": netqueues.HEADER.size, "filename": str(out)}
+            )
+            header = netqueues.Header.decode(await asyncio.to_thread(out.read_bytes))
+            headers[queue.name] = {
+                "tail": header.tail,
+                "head": header.head,
+                "waiting": header.waiting,
+                "consumer_signalled": header.consumer_signalled,
+            }
+        out.unlink(missing_ok=True)
+        return headers
 
     async def arm(self, rules: tuple[SectorError, ...]) -> None:
         """Put `rules` between the device and the disk, replacing any armed."""
@@ -348,8 +539,11 @@ class Machine:
     async def power_off(self) -> None:
         """SIGKILL the guest and reap it. Safe to call more than once."""
         if self._proc is not None and self._proc.returncode is None:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(self._proc.pid, signal.SIGKILL)
+            try:
+                await self._net_settled()
+            finally:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(self._proc.pid, signal.SIGKILL)
             await self._proc.wait()
         for task in self._tasks:
             task.cancel()

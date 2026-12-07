@@ -1,12 +1,13 @@
 """The interpreter for fault program steps: QMP calls and shell probes in,
-typed outcomes out. `perform` never judges, `check` compares with the model.
+typed outcomes out. `perform` never judges; `Interpreter` compares each step
+with the model, and `check` runs a program through it.
 """
 
 from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Final
 
 import structlog
@@ -220,10 +221,27 @@ def settled_restart(step: Step, seen: Outcome) -> Driver | None:
             return None
 
 
-async def serving(m: Machine, driver: Driver, tag: str, ports: Ports) -> bool:
-    """Whether `driver` serves again, shown by a request that succeeds: a
-    module read for blk, a ping for eth. Its own console lines cannot be
-    waited for here, since the next command's echo splices into them."""
+def answered(reply: str, *, suspect: bool) -> bool:
+    """Whether a module read's reply shows the block driver serving.
+
+    `ok` always does. `error` does only while the model holds FatFs's window
+    `suspect` (dirty after a failed write): FatFs then retries that write
+    before every other load, so under a write fault every read fails in
+    FatFs while the restarted driver answers every request it gets (W32, seen
+    at the device: after the first failed write only writes reach it). The
+    reply still came back, which a dead driver cannot do. `EXIT`, the probe
+    process dying, never does.
+    """
+    return reply == "ok" or (suspect and reply == "error")
+
+
+async def serving(
+    m: Machine, driver: Driver, tag: str, ports: Ports, *, suspect: bool = False
+) -> bool:
+    """Whether `driver` serves again, shown by a request that is answered: a
+    module read for blk (`answered`), a ping for eth. Its own console lines
+    cannot be waited for here, since the next command's echo splices into
+    them. `suspect` is the model's FatFs window before the step."""
     for attempt in range(SERVING_TRIES):
         probe = f"{tag}r{attempt}"
         match driver:
@@ -232,7 +250,7 @@ async def serving(m: Machine, driver: Driver, tag: str, ports: Ports) -> bool:
                     m, f"chryso_fs:read_status({probe}, lists).",
                     rf"BLKGONE_{probe.upper()}\|(ok|error|EXIT)",
                 )  # fmt: skip
-                if hit.groups[0] == "ok":
+                if answered(hit.groups[0] or "", suspect=suspect):
                     return True
             case "eth":
                 if await ping(m, probe, ports.take()) == Status.OK:
@@ -270,9 +288,13 @@ async def locate(m: Machine, region: Region, file: int) -> int | None:
 DHCP: Final = r"SOCKET_SMOKE\|DHCP:"
 
 
-async def reboot(m: Machine, modules: Sequence[str]) -> None:
+type Ready = Callable[[Machine], Awaitable[None]]
+
+
+async def reboot(m: Machine, modules: Sequence[str], ready: Ready | None = None) -> None:
     """Reset the system and wait until the shell is ready again: the lease,
-    if the first boot had one, then the prompt, then the probes reloaded."""
+    if the first boot had one, then the prompt, then the probes reloaded,
+    then `ready`, whatever else the caller does after every boot."""
     await m.disarm()
     leased = m.console.search(DHCP) is not None
     mark = m.console.mark()
@@ -281,6 +303,8 @@ async def reboot(m: Machine, modules: Sequence[str]) -> None:
         await m.console.wait(DHCP, since=mark)
     banner = await m.console.wait("Eshell", since=mark)
     await probes.load_test_modules(m, modules, banner)
+    if ready is not None:
+        await ready(m)
 
 
 def boot_outcome(boot: str) -> Outcome:
@@ -318,10 +342,17 @@ async def halt(m: Machine, abi: Abi, modules: Sequence[str], tag: str) -> Outcom
 
 
 async def perform(
-    m: Machine, step: Step, *, tag: str, abi: Abi, port: int, modules: Sequence[str]
+    m: Machine,
+    step: Step,
+    *,
+    tag: str,
+    abi: Abi,
+    port: int,
+    modules: Sequence[str],
+    ready: Ready | None = None,
 ) -> Outcome:
-    """Do `step` and return its outcome. `tag` is a fresh lower-case atom, and
-    `modules` are the probes a reboot reloads."""
+    """Do `step` and return its outcome. `tag` is a fresh lower-case atom,
+    `modules` are the probes a reboot reloads, and `ready` runs after them."""
     match step:
         case Fault(driver=d) | Restart(driver=d):
             mark = m.console.mark()
@@ -411,13 +442,90 @@ async def perform(
         case Halt():
             return await halt(m, abi, modules, tag)
         case Reset():
-            await reboot(m, modules)
+            await reboot(m, modules, ready)
             return Status.OK
         case CrashPut(file=f, seed=s, after_ms=ms):
             await m.console.send(f"chryso_fs:put({tag}, {f}, {s}).")
             await asyncio.sleep(ms / 1000)
-            await reboot(m, modules)
+            await reboot(m, modules, ready)
             return Status.OK
+
+
+class Interpreter:
+    """Fault steps against one machine, one at a time: do the step, confirm
+    the drivers it restarted, judge the outcome against `model` and advance
+    it. `check` runs a whole program through one of these, and the state
+    machine (chryso_testbed.stateful) draws each next step from `model` as it
+    stands after the last real outcome.
+
+    Each step logs a `step` event with its fields and outcome. `observe` sees
+    each step, its outcome and the model before it."""
+
+    def __init__(
+        self,
+        m: Machine,
+        model: Model,
+        *,
+        abi: Abi,
+        modules: Sequence[str],
+        observe: Callable[[Step, Outcome, Model], object] | None = None,
+        step_timeout: float = 300,
+        ready: Ready | None = None,
+    ) -> None:
+        self.m = m
+        self._ready = ready
+        self.model = model
+        self.n = 0
+        self._abi = abi
+        self._modules = modules
+        self._observe = observe
+        self._step_timeout = step_timeout
+        self._ports = Ports()
+        # Drivers left recovering by an unsettled restart, confirmed serving
+        # after the next step.
+        self._pending: set[Driver] = set()
+
+    async def step(self, step: Step) -> Outcome:
+        """Do `step`, failing if its outcome is one `model` does not allow."""
+        m, n, model, ports, pending = self.m, self.n, self.model, self._ports, self._pending
+        allowed = model.expect(step)
+        async with asyncio.timeout(self._step_timeout):
+            seen = await perform(
+                m,
+                step,
+                tag=f"s{n}",
+                abi=self._abi,
+                port=ports.take(),
+                modules=self._modules,
+                ready=self._ready,
+            )
+            suspect = model.storage.suspect
+            if (driver := settled_restart(step, seen)) is not None and not await serving(
+                m, driver, f"s{n}{driver}", ports, suspect=suspect
+            ):
+                raise m.console.fail(f"step {n} {step!r}: {driver} did not serve after its restart")
+            if isinstance(step, Reset | CrashPut):
+                pending.clear()  # a reboot starts every driver afresh
+            unsettled: Driver | None = None
+            if isinstance(step, Fault | Restart) and not step.settle:
+                unsettled = step.driver
+            for driver in sorted(pending - {unsettled}):
+                if not await serving(m, driver, f"s{n}{driver}", ports, suspect=suspect):
+                    log.warning("driver.unconfirmed", driver=driver, n=n)
+                pending.discard(driver)
+            if unsettled is not None and isinstance(seen, Restarted):
+                pending.add(unsettled)
+        if self._observe is not None:
+            self._observe(step, seen, model)
+        fields = {"n": n, **step.model_dump(), "outcome": render(seen)}
+        if seen not in allowed:
+            wanted = "anything" if allowed.anything else sorted(map(render, allowed.values))
+            log.error("step.disallowed", **fields, allowed=wanted)
+            raise m.console.fail(f"step {n} {step!r}: got {render(seen)}, allowed {wanted}")
+        log.info("step", **fields)
+        self.model = model.after(step, seen)
+        self.n = n + 1
+        return seen
 
 
 async def check(
@@ -429,43 +537,21 @@ async def check(
     modules: Sequence[str],
     observe: Callable[[Step, Outcome, Model], object] | None = None,
     step_timeout: float = 300,
+    ready: Ready | None = None,
 ) -> Model:
     """Run `program`, failing at the first outcome `model` does not allow.
 
-    Each step logs a `step` event with its fields and outcome. `observe` sees
-    each step, its outcome and the model before it. Returns
-    the model after the last step, so the caller can see what the run went
-    through (which drivers are gone, say)."""
-    ports = Ports()
-    # Drivers left recovering by an unsettled restart, confirmed serving
-    # after the next step.
-    pending: set[Driver] = set()
-    for n, step in enumerate(program):
-        allowed = model.expect(step)
-        async with asyncio.timeout(step_timeout):
-            seen = await perform(m, step, tag=f"s{n}", abi=abi, port=ports.take(), modules=modules)
-            if (driver := settled_restart(step, seen)) is not None and not await serving(
-                m, driver, f"s{n}{driver}", ports
-            ):
-                raise m.console.fail(f"step {n} {step!r}: {driver} did not serve after its restart")
-            if isinstance(step, Reset | CrashPut):
-                pending.clear()  # a reboot starts every driver afresh
-            unsettled: Driver | None = None
-            if isinstance(step, Fault | Restart) and not step.settle:
-                unsettled = step.driver
-            for driver in sorted(pending - {unsettled}):
-                if not await serving(m, driver, f"s{n}{driver}", ports):
-                    log.warning("driver.unconfirmed", driver=driver, n=n)
-                pending.discard(driver)
-            if unsettled is not None and isinstance(seen, Restarted):
-                pending.add(unsettled)
-        if observe is not None:
-            observe(step, seen, model)
-        fields = {"n": n, **step.model_dump(), "outcome": render(seen)}
-        if seen not in allowed:
-            wanted = "anything" if allowed.anything else sorted(map(render, allowed.values))
-            log.error("step.disallowed", **fields, allowed=wanted)
-            raise m.console.fail(f"step {n} {step!r}: got {render(seen)}, allowed {wanted}")
-        log.info("step", **fields)
-        model = model.after(step, seen)
-    return model
+    Returns the model after the last step, so the caller can see what the run
+    went through (which drivers are gone, say)."""
+    run = Interpreter(
+        m,
+        model,
+        abi=abi,
+        modules=modules,
+        observe=observe,
+        step_timeout=step_timeout,
+        ready=ready,
+    )
+    for step in program:
+        await run.step(step)
+    return run.model

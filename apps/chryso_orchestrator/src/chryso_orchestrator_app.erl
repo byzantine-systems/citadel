@@ -13,8 +13,10 @@ slot 0 (`interfaces/system_abi.zig`). One rule spans keys: with the pool on,
 never judged hung. It fails naming `round_ms`.
 
 Laws (`prop_config`): the defaults validate, a config with exactly one bad
-key fails naming that key, and a pool whose rounds are too short for its
-class period fails naming `round_ms`.
+key fails naming that key, a key the defaults do not name fails as
+`{unknown_config, Key}` (W28), and a pool whose rounds are too short for its
+class period fails naming `round_ms`. A config document from Nix is decoded
+by `chryso_orch_config` and checked here at build time (`orch-release.escript`).
 """.
 -behaviour(application).
 
@@ -35,13 +37,23 @@ class period fails naming `round_ms`.
     pool => none,
     pool_device => chryso_pool_files,
     pool_layout => {12, 4, 6},
-    round_ms => 1000,
+    %% A worker is hung after three silent rounds, about 30 s: a busy one on a
+    %% throttled host was seen silent for 22 s (FINDINGS W26).
+    round_ms => 10000,
     round_deadline_ms => 500,
     hang_rounds => 3,
     grace_rounds => 1,
     pool_resync_ms => 1000,
     pool_scan_ms => 250,
     start_deadline_ms => 2000,
+    pool_drain_deadline_ms => 30000,
+    pool_settle_deadline_ms => 5000,
+    pool_poison_budget => 2,
+    %% How often the dispatcher reads completion windows (chryso_dispatch).
+    pool_completions_ms => 20,
+    %% The metrics sampler's period (0 for off) and ring (chryso_metrics).
+    pool_metrics_ms => 1000,
+    pool_metrics_ring => 256,
     slot_backoff_ms => {100, 5000},
     slot_budget => 5,
     slot_window_ms => 60000,
@@ -75,17 +87,31 @@ stop(_State) ->
     _ = persistent_term:erase({chryso_orchestrator, wants}),
     ok.
 
--doc "The defaults, overridden by the application environment. Not yet validated.".
+-doc """
+The defaults, overridden by the whole application environment, so a key the
+defaults do not name reaches `validate/1` and is refused there (W28). Not yet
+validated.
+""".
 -spec config() -> #{atom() => term()}.
 config() ->
-    maps:map(
-        fun(Key, Default) -> application:get_env(chryso_orchestrator, Key, Default) end,
-        ?DEFAULTS
-    ).
+    maps:merge(?DEFAULTS, maps:from_list(application:get_all_env(chryso_orchestrator))).
 
--doc "Check every key, in a fixed order, and report the first bad one.".
--spec validate(#{atom() => term()}) -> {ok, settings()} | {error, {bad_config, atom(), term()}}.
+-doc """
+Check every key, in a fixed order, and report the first bad one. A key the
+defaults do not name is refused first, as `{unknown_config, Key}`: a
+misspelled key would otherwise boot on its default.
+""".
+-spec validate(#{atom() => term()}) ->
+    {ok, settings()} | {error, {bad_config, atom(), term()} | {unknown_config, term()}}.
 validate(Config) ->
+    case lists:sort(maps:keys(maps:without(maps:keys(?DEFAULTS), Config))) of
+        [] -> validate_known(Config);
+        [Unknown | _] -> {error, {unknown_config, Unknown}}
+    end.
+
+-spec validate_known(#{atom() => term()}) ->
+    {ok, settings()} | {error, {bad_config, atom(), term()}}.
+validate_known(Config) ->
     Bad = [
         {K, V}
      || K <:- lists:sort(maps:keys(?DEFAULTS)),
@@ -129,6 +155,14 @@ pool(#{pool := on} = C) ->
                 resync_ms => maps:get(pool_resync_ms, C),
                 scan_ms => maps:get(pool_scan_ms, C),
                 start_deadline_ms => maps:get(start_deadline_ms, C),
+                drain_deadline_ms => maps:get(pool_drain_deadline_ms, C),
+                settle_deadline_ms => maps:get(pool_settle_deadline_ms, C),
+                poison_budget => maps:get(pool_poison_budget, C),
+                dispatch => #{drain_ms => maps:get(pool_completions_ms, C)},
+                metrics => #{
+                    period_ms => maps:get(pool_metrics_ms, C),
+                    ring => maps:get(pool_metrics_ring, C)
+                },
                 backoff => #{
                     first_ms => First,
                     cap_ms => Cap,
@@ -167,6 +201,8 @@ valid(slot_backoff_ms, {First, Cap}) when ?IS_POS(First), ?IS_POS(Cap) ->
     First =< Cap andalso Cap =< 16#FFFFFFFF;
 valid(slot_budget, V) ->
     V =:= infinity orelse ?IS_POS(V);
+valid(pool_poison_budget, V) ->
+    V =:= infinity orelse ?IS_POS(V);
 valid(hang_rounds, V) when is_integer(V) ->
     V >= 2;
 valid(grace_rounds, V) when ?IS_NON_NEG(V) ->
@@ -174,11 +210,19 @@ valid(grace_rounds, V) when ?IS_NON_NEG(V) ->
 %% The port's scan tick: 0 for none, else no faster than 10 ms.
 valid(pool_scan_ms, V) when is_integer(V) ->
     V =:= 0 orelse (V >= 10 andalso V =< 60000);
+%% The sampler's period: 0 for off, else no faster than 10 ms. The ring
+%% holds at most 65536 reads.
+valid(pool_metrics_ms, V) when is_integer(V) ->
+    V =:= 0 orelse (V >= 10 andalso V =< 60000);
+valid(pool_metrics_ring, V) when is_integer(V) ->
+    V >= 1 andalso V =< 65536;
 valid(degraded_percent, V) when is_integer(V) ->
     V >= 0 andalso V =< 100;
 valid(K, V) when
     (K =:= round_ms orelse K =:= round_deadline_ms orelse K =:= pool_resync_ms orelse
-        K =:= start_deadline_ms orelse K =:= slot_window_ms orelse K =:= class_period_us),
+        K =:= start_deadline_ms orelse K =:= slot_window_ms orelse K =:= class_period_us orelse
+        K =:= pool_drain_deadline_ms orelse K =:= pool_settle_deadline_ms orelse
+        K =:= pool_completions_ms),
     ?IS_POS(V)
 ->
     true;

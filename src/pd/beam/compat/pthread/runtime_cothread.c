@@ -10,6 +10,7 @@
 #include "runtime_cothread.h"
 #include "runtime_cothread_state.h"
 #include "runtime_drain.h"
+#include "runtime_trace.h"
 #include "runtime_wait.h"
 
 #include <microkit.h>
@@ -21,6 +22,34 @@
 
 static co_control_t co_controller;
 static _Atomic(bool) co_runtime_up;
+
+/* The root's last turn, in counter ticks, and whether a busy cothread gave the
+ * CPU back because the root had gone unseen for a quantum. One core and
+ * cooperative switching make relaxed order enough, and the atomics mark the
+ * objects every cothread shares. */
+static _Atomic(uint64_t) root_seen;
+static _Atomic(bool) root_starved;
+/* How long the root may go unseen, in counter ticks. 20 ms is far above any
+ * root callback and well under the timer delays the BEAM notices. Zero (an
+ * unknown counter frequency) turns the preemption point off. */
+static uint64_t root_quantum;
+static constexpr uint64_t root_quantum_per_second = 50;
+
+static uint64_t read_counter(void) {
+  uint64_t v = 0;
+  __asm__ volatile("mrs %0, cntpct_el0" : "=r"(v));
+  return v;
+}
+
+static uint64_t read_frequency(void) {
+  uint64_t v = 0;
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(v));
+  return v;
+}
+
+static void root_mark_seen(void) {
+  atomic_store_explicit(&root_seen, read_counter(), memory_order_relaxed);
+}
 
 static void *runtime_malloc_stack(size_t bytes, void *context) {
   (void)context;
@@ -81,6 +110,9 @@ runtime_status_t thread_init(void) {
 
   microkit_cothread_init(&co_controller, RUNTIME_CO_STACK_SIZE, stacks);
   runtime_wait_init();
+  root_quantum = read_frequency() / root_quantum_per_second;
+  atomic_store_explicit(&root_starved, false, memory_order_relaxed);
+  root_mark_seen();
   atomic_store_explicit(&co_runtime_up, true, memory_order_release);
   return RUNTIME_STATUS_OK;
 }
@@ -96,12 +128,31 @@ static constexpr uint32_t drain_round_limit = 64;
 /* libmicrokitco's root handle; its name is private to libmicrokitco.c. */
 static constexpr microkit_cothread_ref_t root_thread = 0;
 
+void runtime_co_preempt_point(void) {
+  if (!runtime_co_ready() || microkit_cothread_my_handle() == root_thread) {
+    return;
+  }
+  const uint64_t seen = atomic_load_explicit(&root_seen, memory_order_relaxed);
+  if (!runtime_root_starved(read_counter(), seen, root_quantum)) {
+    return;
+  }
+  /* The root is in the FIFO queue whenever a cothread runs, so one yield
+   * reaches it once every cothread ahead has had a turn. */
+  atomic_store_explicit(&root_starved, true, memory_order_relaxed);
+  runtime_trace(runtime_trace_preempt, 0, 0);
+  microkit_cothread_yield();
+}
+
 bool thread_drain(void) {
   if (!runtime_co_ready() || microkit_cothread_my_handle() != root_thread) {
     return false;
   }
   for (uint32_t rounds = 0;; rounds++) {
-    switch (runtime_drain_next(co_controller.scheduling_queue.items != 0,
+    root_mark_seen();
+    const bool starved =
+        atomic_exchange_explicit(&root_starved, false, memory_order_relaxed);
+    switch (runtime_drain_next(starved,
+                               co_controller.scheduling_queue.items != 0,
                                rounds, drain_round_limit)) {
     case runtime_drain_idle:
       return false;
