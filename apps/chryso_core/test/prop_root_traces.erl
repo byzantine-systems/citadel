@@ -16,20 +16,24 @@ from a file becomes an atom.
 -export([prop_model_agrees_with_c/0]).
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
 
+%% The corpus is fixed, so one case covers it and a larger -n repeats it.
 prop_model_agrees_with_c() ->
-    ?FORALL(
-        Dir,
-        exactly(corpus_dir()),
-        begin
-            Files = corpus(Dir),
-            Diverged = [{filename:basename(F), E} || F <- Files, {error, E} <- [replay(F)]],
-            ?WHENFAIL(
-                ?LOG_ERROR("~b of ~b traces diverged:~n~p", [
-                    length(Diverged), length(Files), Diverged
-                ]),
-                Files =/= [] andalso Diverged =:= []
-            )
-        end
+    proper:numtests(
+        1,
+        ?FORALL(
+            Dir,
+            exactly(corpus_dir()),
+            begin
+                Files = corpus(Dir),
+                Diverged = [{filename:basename(F), E} || F <- Files, {error, E} <- [replay(F)]],
+                ?WHENFAIL(
+                    ?LOG_ERROR("~b of ~b traces diverged:~n~p", [
+                        length(Diverged), length(Files), Diverged
+                    ]),
+                    Files =/= [] andalso Diverged =:= []
+                )
+            end
+        )
     ).
 
 corpus_dir() ->

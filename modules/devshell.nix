@@ -41,6 +41,8 @@
           gnumake
           qemu
           cpio
+          # The Root spec in specs/root, with Apalache for `quint verify`.
+          quint
           # The testbed's interpreter, as testbed-unit has it (pytest,
           # Hypothesis, mypy and the testbed's dependencies).
           config.packages.testbed-python
@@ -114,9 +116,10 @@
           root=$(nix build --no-link --print-out-paths "$DEVENV_ROOT#root-traces")
           journal=$(nix build --no-link --print-out-paths "$DEVENV_ROOT#journal-traces")
           liveness=$(nix build --no-link --print-out-paths "$DEVENV_ROOT#liveness-traces")
+          quint=$(nix build --no-link --print-out-paths "$DEVENV_ROOT#quint-traces")
           cd "$DEVENV_ROOT/apps"
           CHRYSO_ABI_GENERATED="$generated" CHRYSO_ROOT_TRACES="$root" \
-            CHRYSO_JOURNAL_TRACES="$journal" CHRYSO_LIVENESS_TRACES="$liveness" \
+            CHRYSO_JOURNAL_TRACES="$journal" CHRYSO_LIVENESS_TRACES="$liveness" CHRYSO_QUINT_TRACES="$quint" \
             exec rebar3 "$@"
         '';
 
