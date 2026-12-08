@@ -174,7 +174,8 @@
       "a planted CRC change or driver fragment in a frame is refused as damaged",
       "the fast frame reader equals the bytewise reference on generated logs",
       "the fault model's orchestrator steps keep their laws: a want is a restart through the orchestrator, a rewant and a look change nothing, a look reads Root alone, nothing is commanded without a status page, and a reset forgets every want",
-      "the fault model's condition table agrees with chryso_condition on every row of the Erlang condition vectors"
+      "the fault model's condition table agrees with chryso_condition on every row of the Erlang condition vectors",
+      "the fault model's Root answers every driver fault and commanded driver restart in the Quint spec's traces exactly as the spec does, up to the first committed spec that changes the drivers' budget, and every skipped step leaves the drivers' records as they were"
     ]
   },
   "testbed-boot": {

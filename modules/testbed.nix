@@ -131,6 +131,7 @@
         dontInstall = true;
         env.CHRYSO_FRAME_VECTORS = "${config.packages.frame-vectors}";
         env.CHRYSO_CONDITION_VECTORS = "${config.packages.condition-vectors}";
+        env.CHRYSO_QUINT_LINES = "${config.packages.quint-root-lines}";
         env.CHRYSO_SLOT_VECTORS = "${config.packages.slot-vectors}";
         env.CHRYSO_LIVE_VECTORS = "${config.packages.live-vectors}";
         buildPhase = ''
