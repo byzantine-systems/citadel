@@ -101,4 +101,27 @@ root_status_publish(root_status_state *state, chryso_root_status_page *page,
                     uint64_t now, bool clock_valid,
                     const chryso_root_event *events, size_t event_count);
 
+/* The wire reason of a give-up, carried by a giveup event and by an accepted
+ * restart's reply. One definition, so Root and the host harness agree. No
+ * default, so -Wswitch flags a new action that lacks a wire reason. */
+[[__nodiscard__]] static inline chryso_root_giveup_reason
+root_status_giveup(root_restart_action action) {
+  switch (action) {
+  case root_restart_giveup_budget_exhausted:
+    return chryso_root_giveup_reason_budget_exhausted;
+  case root_restart_giveup_window_exhausted:
+    return chryso_root_giveup_reason_window_exhausted;
+  case root_restart_giveup_lifetime_exhausted:
+    return chryso_root_giveup_reason_lifetime_exhausted;
+  case root_restart_giveup_no_entry:
+    return chryso_root_giveup_reason_no_entry;
+  case root_restart_resume:
+  case root_restart_ignore_gone:
+  case root_restart_hold:
+  case root_restart_quarantine:
+    break;
+  }
+  return chryso_root_giveup_reason_unset;
+}
+
 #endif

@@ -472,9 +472,15 @@
             export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-cache"
             cd tests/host
             # The pinned LionsOS tree, for the suites over its pure FAT headers,
-            # and libhegel with the glibc whose loader runs the Hegel suites.
+            # libhegel with the glibc whose loader runs the Hegel suites, and the
+            # Quint spec's corpus for the replay. A suite whose input is missing
+            # is skipped, so the replay must be seen to run in both variants.
+            set -o pipefail
             zig build test --summary all -Dlionsos-src=${config.packages.lionsos-src} \
-              -Dhegel=${config.packages.libhegel} -Dglibc=${pkgs.glibc}
+              -Dhegel=${config.packages.libhegel} -Dglibc=${pkgs.glibc} \
+              -Dquint-traces=${config.packages.quint-root-lines} 2>&1 | tee $TMPDIR/summary
+            grep -q 'run exe suite_root_quint_debug' $TMPDIR/summary
+            grep -q 'run exe suite_root_quint_release' $TMPDIR/summary
             touch $out
             runHook postBuild
           '';

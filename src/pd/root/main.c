@@ -493,27 +493,6 @@ static void root_status_policy(uint32_t budget[static chryso_child_count],
   }
 }
 
-/* No default, so -Wswitch flags a new action that lacks a wire reason. */
-static chryso_root_giveup_reason
-root_status_giveup(root_restart_action action) {
-  switch (action) {
-  case root_restart_giveup_budget_exhausted:
-    return chryso_root_giveup_reason_budget_exhausted;
-  case root_restart_giveup_window_exhausted:
-    return chryso_root_giveup_reason_window_exhausted;
-  case root_restart_giveup_lifetime_exhausted:
-    return chryso_root_giveup_reason_lifetime_exhausted;
-  case root_restart_giveup_no_entry:
-    return chryso_root_giveup_reason_no_entry;
-  case root_restart_resume:
-  case root_restart_ignore_gone:
-  case root_restart_hold:
-  case root_restart_quarantine:
-    break;
-  }
-  return chryso_root_giveup_reason_unset;
-}
-
 /* The event kind of an action that was not ignore_gone. */
 static chryso_root_event_kind root_status_kind(root_restart_action action) {
   switch (action) {
