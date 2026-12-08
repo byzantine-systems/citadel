@@ -1,0 +1,50 @@
+{
+  "budgetRespected": {
+    "from": "else if (r.lifetime >= budget) GiveupBudget",
+    "to": "else if (r.lifetime > budget) GiveupBudget"
+  },
+  "lifetimeCapped": {
+    "from": "else minInt(p.budgets.get(c), HARD_MAX)",
+    "to": "else p.budgets.get(c)"
+  },
+  "goneAbsorbing": {
+    "from": "else if (a == IgnoreGone) (a, r)",
+    "to": "else if (a == IgnoreGone) (a, { ...r, state: Live })"
+  },
+  "driversNeverHeld": {
+    "from": "val plan = if (isSlot(c)) planSlot(r, budget, s.now) else planDriver(r, budget)",
+    "to": "val plan = planSlot(r, budget, s.now)"
+  },
+  "refusalHasNoEffect": {
+    "from": "verdict(Stale, List(GENERATION, s.seq, s.records.get(c).lifetime, 0), NoAct)",
+    "to": "verdict(Stale, List(GENERATION, s.seq, s.records.get(c).lifetime, 0), RestartAct(c))"
+  },
+  "alreadyDoneHasNoEffect": {
+    "from": "if (repeats(s.fence, OP_RESTART, args)) verdict(AlreadyDone, s.fence.values, NoAct)",
+    "to": "if (repeats(s.fence, OP_RESTART, args)) verdict(AlreadyDone, s.fence.values, RestartAct(c))"
+  },
+  "startStrictlyNewer": {
+    "from": "else if (word(args, 3) <= r.slot_generation) stale",
+    "to": "else if (word(args, 3) < r.slot_generation) stale"
+  },
+  "slotGenerationMonotone": {
+    "from": "val e = slotEffect(s1, c, { ...s1.records.get(c), state: Stopped }, cmd.op, cmd.args)",
+    "to": "val e = slotEffect(s1, c, { ...s1.records.get(c), state: Stopped, slot_generation: 0 }, cmd.op, cmd.args)"
+  },
+  "quarantineIffWindowFull": {
+    "from": "val held = if (counted.window >= SLOT_FAULTS) Quarantine else Hold",
+    "to": "val held = if (counted.window >= SLOT_FAULTS - 1) Quarantine else Hold"
+  },
+  "talliesCountCommands": {
+    "from": "val t = { ...s.tallies, rejected: s.tallies.rejected + 1 }",
+    "to": "val t = s.tallies"
+  },
+  "tokensBounded": {
+    "from": "else if (due >= room) { tokens: TOKENS, last: now }",
+    "to": "else if (due >= room) { tokens: b.tokens + due, last: now }"
+  },
+  "seqEvenAndMonotone": {
+    "from": "val s1 = { ...s, records: s.records.set(c, r), seq: seq }",
+    "to": "val s1 = { ...s, records: s.records.set(c, r), seq: seq - 1 }"
+  }
+}

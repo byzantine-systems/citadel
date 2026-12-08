@@ -453,5 +453,19 @@
     "protects": [
       "every pool gate rule fails for every slot, page, mapper and allowlisted symbol it covers, on in-memory mutants of the real pool-image capDL and worker.elf, after the untouched files pass"
     ]
+  },
+  "quint-spec": {
+    "kind": "pure",
+    "protects": [
+      "every module of the Root spec typechecks and every run test passes",
+      "the restart, fence and slot laws show no counterexample over 10000 sampled walks of 100 steps while every witness is reached",
+      "each law kills its planted defect in a copy of the spec"
+    ]
+  },
+  "quint-verify": {
+    "kind": "pure",
+    "protects": [
+      "the restart, fence and slot laws hold in every execution of the Root spec up to 3 steps (Apalache)"
+    ]
   }
 }

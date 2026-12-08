@@ -147,6 +147,7 @@
         ./modules/beam.nix
         ./modules/images.nix
         ./modules/checks.nix
+        ./modules/specs.nix
         ./modules/testbed.nix
         ./modules/devshell.nix
       ];
