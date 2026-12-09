@@ -93,6 +93,16 @@ Laws (`prop_dispatch_core`), each with the planted defect that breaks it:
   nothing (the generation not compared on a window)
 - R2 no route before fence: work is published to a slot only at the
   generation its route names (the D2 law, across resets)
+- a drain answers `{retry, draining}` only for a request whose publish never
+  reached the journal. The request whose publish is out stays queued until
+  its answer is read, and a draining slot settles what is still queued only
+  once nothing is out (every queued request expired by the drain itself)
+- a drain older than the slot's route changes nothing, even before a ledger
+  exists there (a ledger made at the drain's generation, closing the live
+  slot)
+- a completion read for the request whose publish is out completes it: the
+  completion proves the publish landed, at `head + 1` (the completion
+  refused as not in flight, so the result is dropped)
 """.
 
 -export([new/2, step/2, replay/2, view/1, pending/1, in_flight/1, stats/2]).
@@ -583,6 +593,26 @@ pin_lost(#{out := {Phase, work, Id}, head := Head, ledger := L} = S) when
 pin_lost(S) ->
     S.
 
+%% The request whose work publish is out, or none.
+out_work(#{out := {Phase, work, Id}}) when
+    Phase =:= publish; Phase =:= probe; Phase =:= retry
+->
+    Id;
+out_work(_S) ->
+    none.
+
+%% A completion for the request whose publish is out proves the publish
+%% landed, and at `head + 1`, since one publish is out per slot. `out` and
+%% `head` are left for that publish's own answer to settle.
+landed(Id, #{head := Head} = S, L) ->
+    case out_work(S) =:= Id andalso chryso_request:state(Id, L) =:= queued of
+        true ->
+            {_, L1} = chryso_request:published(Id, Head + 1, L),
+            L1;
+        false ->
+            L
+    end.
+
 %% --- fault recovery -------------------------------------------------------------
 
 %% Slot K faulted at G. A slot with no ledger at G holds nothing there, and
@@ -683,7 +713,20 @@ drain(K, G, M0) ->
                     drain_at(K, G, M0)
             end;
         #{} ->
-            drain_at(K, G, M0)
+            %% No ledger yet. A drain older than the slot's route is an old
+            %% effect: it neither makes a ledger at its generation nor
+            %% closes the live slot.
+            case route_generation(K, M0) of
+                RG when is_integer(RG), RG > G -> {[], M0};
+                _ -> drain_at(K, G, M0)
+            end
+    end.
+
+%% The newest generation the routes name for slot K, or none.
+route_generation(K, #{routes := Routes}) ->
+    case [G || #{slot := S, generation := G} <- Routes, S =:= K] of
+        [] -> none;
+        Gs -> lists:max(Gs)
     end.
 
 drain_at(K, G, M0) ->
@@ -691,9 +734,13 @@ drain_at(K, G, M0) ->
     #{slots := #{K := #{drain := D, ledger := L} = S}, requests := Reqs} = M,
     case {chryso_request:generation(L), D} of
         {G, none} ->
+            Out = out_work(S),
             Queued = lists:sort([
                 Id
-             || Id := #{slot := Slot} <- Reqs, Slot =:= K, chryso_request:state(Id, L) =:= queued
+             || Id := #{slot := Slot} <- Reqs,
+                Slot =:= K,
+                Id =/= Out,
+                chryso_request:state(Id, L) =:= queued
             ]),
             L1 = lists:foldl(
                 fun(Id, Acc) ->
@@ -825,7 +872,7 @@ complete(K, G, Entries, S0, M0) ->
                 Kind =:= work; Kind =:= rejected
             ->
                 #{request_id := Id, status := Status, payload := P} = C,
-                case Id > 0 andalso chryso_request:complete(G, Id, Status, P, L) of
+                case Id > 0 andalso chryso_request:complete(G, Id, Status, P, landed(Id, S, L)) of
                     {ok, L1} ->
                         State =
                             case Status of
@@ -941,17 +988,8 @@ plan_publish(K, #{slots := Slots, requests := Reqs, now := Now} = M) ->
         {none, [Id | _], _} ->
             Entry = #{id => Id, workload => 0, deadline => 0, kind => cancel, payload => <<>>},
             {[{publish, K, G, Entry}], slots_put(K, S#{out := {publish, cancel, Id}}, M)};
-        {none, [], none} when Drain =/= none ->
-            %% Draining: the DRAIN entry, once, and never work after it.
-            case Drain of
-                {pending, Id} ->
-                    Entry = #{
-                        id => Id, workload => 0, deadline => 0, kind => drain, payload => <<>>
-                    },
-                    {[{publish, K, G, Entry}], slots_put(K, S#{out := {publish, drain, Id}}, M)};
-                _ ->
-                    {[], M}
-            end;
+        {none, [], _} when Drain =/= none ->
+            plan_drain(K, M);
         {none, [], none} ->
             case chryso_request:next(L) of
                 none ->
@@ -976,6 +1014,46 @@ plan_publish(K, #{slots := Slots, requests := Reqs, now := Now} = M) ->
         _ ->
             {[], M}
     end.
+
+%% Draining with nothing out, so no queued request can still reach the
+%% journal: each settles as `{retry, draining}`. Then the DRAIN entry, once,
+%% and never work after it.
+plan_drain(K, M0) ->
+    {E, M} = drain_queued(K, M0),
+    #{slots := #{K := #{full := Full, ledger := L, drain := Drain} = S}} = M,
+    case {Full, Drain} of
+        {none, {pending, Id}} ->
+            Entry = #{id => Id, workload => 0, deadline => 0, kind => drain, payload => <<>>},
+            G = chryso_request:generation(L),
+            {E ++ [{publish, K, G, Entry}], slots_put(K, S#{out := {publish, drain, Id}}, M)};
+        _ ->
+            {E, M}
+    end.
+
+drain_queued(K, #{slots := Slots, requests := Reqs} = M) ->
+    #{K := #{ledger := L} = S} = Slots,
+    Queued = lists:sort([
+        Id
+     || Id := #{slot := Slot} <- Reqs, Slot =:= K, chryso_request:state(Id, L) =:= queued
+    ]),
+    L1 = lists:foldl(
+        fun(Id, Acc) ->
+            {expired, Acc1} = chryso_request:expire(Id, Acc),
+            Acc1
+        end,
+        L,
+        Queued
+    ),
+    Reqs1 = maps:map(
+        fun(Id, Info) ->
+            case lists:member(Id, Queued) of
+                true -> Info#{cause := draining};
+                false -> Info
+            end
+        end,
+        Reqs
+    ),
+    settle([{Id, expired} || Id <- Queued], slots_put(K, S#{ledger := L1}, M#{requests := Reqs1})).
 
 plan_ack(K, #{slots := Slots} = M) ->
     #{K := #{acking := A, seen := Seen, cack := CAck, ledger := L} = S} = Slots,
