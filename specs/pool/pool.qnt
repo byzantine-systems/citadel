@@ -8,14 +8,21 @@
  * environment may lose. The fleet and Root are environment actions only, a
  * fault, a restart at a new generation, a release and a stop after a drain.
  *
- * | Spec              | C                                  | Erlang                            |
- * |-------------------|------------------------------------|-----------------------------------|
- * | decide            | runtime_pool_publish, _ack, _hint  | chryso_fake_pool                  |
- * | worker            | exec_pump                          | none                              |
- * | read_window       | none                               | chryso_dispatch_core window       |
- * | settle            | none                               | chryso_request:withdraw/2         |
- * | drain gate        | none                               | chryso_drain:gate/1               |
- * | route             | none                               | chryso_route:pick/4               |
+ * | Spec              | C                                  | Erlang                                    |
+ * |-------------------|------------------------------------|-------------------------------------------|
+ * | decide            | runtime_pool_publish, _ack, _hint  | chryso_fake_pool                          |
+ * | worker            | exec_pump                          | none                                      |
+ * | as_d, plan_slot   | none                               | chryso_dispatch_core:step/2 (absorb, plan)|
+ * | read_window       | none                               | chryso_dispatch_core window, complete     |
+ * | settle            | none                               | finish_settle, chryso_request:withdraw/2  |
+ * | fence             | none                               | chryso_dispatch_core move, fence_slot     |
+ * | drain_open        | none                               | chryso_drain:gate/1                       |
+ * | route, oldest     | none                               | chryso_route:pick/4, chryso_request:next/1|
+ *
+ * The dispatcher plans after every input, as step/2 does, so no input lands
+ * between a decision and its device call. prop_pool_quint replays every
+ * trace through chryso_dispatch_core, reading each transition from the
+ * ghost log.
  *
  * Left out on purpose, deadlines and cancels, the admission rate, classes,
  * the dormant and corrupt-journal refusals (no reachable state has them),
@@ -86,7 +93,7 @@ module pool {
     | Moved
     | Rejected
 
-  type Req = { slot: Slot, gen: Gen, state: ReqState }
+  type Req = { slot: Slot, gen: Gen, state: ReqState, order: int }
 
   type Out = NoOut | PubOut(EntryKind) | ProbeOut(EntryKind) | RetryOut(EntryKind)
   type DrainSt = NoDrain | DrainPending | DrainAt({ seq: int, drained: bool }) | DrainReported
@@ -111,6 +118,7 @@ module pool {
     slots: Slot -> SlotView,
     answers: List[{ id: Id, state: ReqState }],
     stats: Stats,
+    fenced: Set[Id],
   }
 
   type WState = { gen: Gen, taken: List[Entry] }
@@ -142,6 +150,7 @@ module pool {
     drain_fenced: int,
     faults: int,
     drained: Set[(Slot, Gen)],
+    log: List[{ node: Node, effect: Custom }],
   }
 
   type Image = { slots: Set[int], ids: Set[int], capacity: int, reserve: int, max_gen: int }
@@ -167,11 +176,11 @@ module pool {
 
   pure val EMPTY_D: DState =
     { reqs: Map(), slots: SLOTS.mapBy(_ => fresh_view(1)), answers: List(),
-      stats: { fulls: 0, probes: 0 } }
+      stats: { fulls: 0, probes: 0 }, fenced: Set() }
 
   pure val EMPTY_GHOST: Ghost =
     { submitted: Set(), taken: Set(), completed: Set(), lost_wakes: 0,
-      done_after_lost: false, coalesced: 0, drained_ok: 0, drain_fenced: 0, faults: 0, drained: Set() }
+      done_after_lost: false, coalesced: 0, drained_ok: 0, drain_fenced: 0, faults: 0, drained: Set(), log: List() }
 
   pure val IMAGE: Image =
     { slots: SLOTS, ids: IDS, capacity: CAPACITY, reserve: RESERVE, max_gen: MAX_GEN }
@@ -236,7 +245,24 @@ module pool {
     { env: if (notifies(a)) wake(stored, c.k) else stored, answer: a }
   }
 
-  pure def apply_custom(env: GlobalContext, ce: Custom): GlobalContext = match ce {
+  /// The process whose transition an effect belongs to.
+  pure def actor(ce: Custom): Node = match ce {
+    | Device(_) => D
+    | Scan => D
+    | Forget(f) => f.node
+    | Consume(c) => c.node
+    | Announce(a) => W(a.k)
+    | Complete(c) => W(c.k)
+  }
+
+  /// Every effect is logged with its process, so a trace says what each
+  /// process did, a run test's trace included. The log is observation only.
+  pure def apply_custom(env: GlobalContext, ce: Custom): GlobalContext = {
+    val g = env.extensions.ghost
+    effect(with_ghost(env, { ...g, log: g.log.append({ node: actor(ce), effect: ce }) }), ce)
+  }
+
+  pure def effect(env: GlobalContext, ce: Custom): GlobalContext = match ce {
     | Device(c) => {
       val r = call(env, c)
       { ...r.env, messages: r.env.messages.setBy(D, b => b.setAdd(Reply({ call: c, answer: r.answer }))) }
@@ -310,7 +336,9 @@ module pool {
     if (terminal(d.reqs.get(id).state)) d
     else { ...d, reqs: d.reqs.setBy(id, r => { ...r, state: st }), answers: d.answers.append({ id: id, state: st }) }
 
-  pure def least(s: Set[int]): int = s.fold(-1, (a, x) => if (a == -1 or x < a) x else a)
+  /// The request that arrived first, as the shell numbers them.
+  pure def oldest(d: DState, ids: Set[Id]): Id =
+    ids.fold(-1, (a, x) => if (a == -1 or d.reqs.get(x).order < d.reqs.get(a).order) x else a)
 
   /// A completion window at the view's generation. A page at any other
   /// generation changes nothing.
@@ -360,6 +388,24 @@ module pool {
     with_view(d2, k, { ...view(d2, k), routed: false, out: NoOut, acking: false, drain: NoDrain })
   }
 
+  /// A route to a newer generation fences the old one, as the core's move
+  /// does. Queued work never reached the journal, and the rest (the out
+  /// publish included) may have, with no final ack to tell.
+  pure def fence(d: DState, k: Slot): DState = {
+    val out = out_id(view(d, k))
+    of_slot(d, k).fold(d, (acc, id) => match acc.reqs.get(id).state {
+      | Queued => if (id == out) unknown_fenced(acc, id) else finish(acc, id, Moved)
+      | Published(_) => unknown_fenced(acc, id)
+      | Active(_) => unknown_fenced(acc, id)
+      | _ => acc
+    })
+  }
+
+  pure def unknown_fenced(d: DState, id: Id): DState = {
+    val d1 = finish(d, id, Unknown)
+    { ...d1, fenced: d1.fenced.union(Set(id)) }
+  }
+
   /// The fewest pending, then the lowest slot, among routed slots not draining.
   pure def route(d: DState): int = {
     val open = SLOTS.filter(k => view(d, k).routed and view(d, k).drain == NoDrain)
@@ -394,11 +440,32 @@ module pool {
 
   pure def forget(node: Node, m: Message): Effect = choreo::CustomEffect(Forget({ node: node, msg: m }))
 
-  pure def as_d(ctx: LocalContext, d: DState, effs: Set[Effect]): Transition =
-    { post_state: { ...ctx.state, role: Disp(d) }, effects: effs }
+  /// Every dispatcher transition handles one input and then plans, as
+  /// chryso_dispatch_core's step/2 does, so no input can land between a
+  /// decision and the device call it makes.
+  pure def as_d(ctx: LocalContext, d: DState, effs: Set[Effect]): Transition = {
+    val planned = SLOTS.fold({ d: d, effs: effs }, (acc, k) => plan_slot(acc, k))
+    { post_state: { ...ctx.state, role: Disp(planned.d) }, effects: planned.effs }
+  }
+
+  /// One slot's plan, in the core's order. Publish if it can, ack what it
+  /// has seen, report a drain whose gate opened.
+  pure def plan_slot(acc: { d: DState, effs: Set[Effect] }, k: Slot): { d: DState, effs: Set[Effect] } = {
+    val d0 = acc.d
+    val publish = can_publish(d0, k)
+    val kind = next_kind(d0, k)
+    val d1 = if (publish) with_view(d0, k, { ...view(d0, k), out: PubOut(kind) }) else d0
+    val e1 = if (publish) acc.effs.setAdd(device(k, view(d0, k).gen, Publish(kind))) else acc.effs
+    val v1 = view(d1, k)
+    val ack = v1.routed and v1.seen > v1.cack and not(v1.acking)
+    val d2 = if (ack) with_view(d1, k, { ...v1, acking: true }) else d1
+    val e2 = if (ack) e1.setAdd(device(k, v1.gen, Ack(v1.seen))) else e1
+    val d3 = if (drain_open(d2, k)) with_view(d2, k, { ...view(d2, k), drain: DrainReported, routed: false }) else d2
+    { d: d3, effs: e2 }
+  }
 
   pure def next_kind(d: DState, k: Slot): EntryKind =
-    if (view(d, k).drain == DrainPending) DrainEntry else Work(least(queued(d, k)))
+    if (view(d, k).drain == DrainPending) DrainEntry else Work(oldest(d, queued(d, k)))
 
   pure def can_publish(d: DState, k: Slot): bool = {
     val v = view(d, k)
@@ -412,12 +479,6 @@ module pool {
       },
     }
   }
-
-  pure def publishes(ctx: LocalContext, d: DState): Set[Transition] =
-    SLOTS.filter(k => can_publish(d, k)).map(k => {
-      val kind = next_kind(d, k)
-      as_d(ctx, with_view(d, k, { ...view(d, k), out: PubOut(kind) }), Set(device(k, view(d, k).gen, Publish(kind))))
-    })
 
   pure def on_published(ctx: LocalContext, d: DState, k: Slot, kind: EntryKind, a: Answer, done: Effect): Transition = {
     val v = view(d, k)
@@ -476,10 +537,11 @@ module pool {
     match m {
       | Submit(id) => {
         val k = route(d)
+        val order = d.reqs.keys().size() + 1
         val d1 =
-          if (k == -1) { ...d, reqs: d.reqs.put(id, { slot: -1, gen: 0, state: Rejected }),
+          if (k == -1) { ...d, reqs: d.reqs.put(id, { slot: -1, gen: 0, state: Rejected, order: order }),
                          answers: d.answers.append({ id: id, state: Rejected }) }
-          else { ...d, reqs: d.reqs.put(id, { slot: k, gen: view(d, k).gen, state: Queued }) }
+          else { ...d, reqs: d.reqs.put(id, { slot: k, gen: view(d, k).gen, state: Queued, order: order }) }
         Set(as_d(ctx, d1, Set(done)))
       }
       | DrainCmd(c) => {
@@ -493,7 +555,7 @@ module pool {
         if (c.g == view(d, c.k).gen) Set(as_d(ctx, settle(d, c.k, ctx.extensions.pages.get(c.k)), Set(done)))
         else Set(as_d(ctx, d, Set(done)))
       | Route(c) =>
-        if (c.g > view(d, c.k).gen) Set(as_d(ctx, with_view(d, c.k, fresh_view(c.g)), Set(done)))
+        if (c.g > view(d, c.k).gen) Set(as_d(ctx, with_view(fence(d, c.k), c.k, fresh_view(c.g)), Set(done)))
         else Set(as_d(ctx, d, Set(done)))
       | Reply(r) => Set(on_reply(ctx, d, r))
       | Wake => Set()
@@ -519,11 +581,6 @@ module pool {
       .setAdd(choreo::CustomEffect(Consume({ node: D, ev: DrainTick }))))
   }
 
-  pure def acks(ctx: LocalContext, d: DState): Set[Transition] =
-    SLOTS.filter(k => view(d, k).routed and view(d, k).seen > view(d, k).cack and not(view(d, k).acking))
-      .map(k => as_d(ctx, with_view(d, k, { ...view(d, k), acking: true }),
-        Set(device(k, view(d, k).gen, Ack(view(d, k).seen)))))
-
   /// The fence is acked, the worker reported drained, nothing is in flight.
   pure def drain_open(d: DState, k: Slot): bool = {
     val v = view(d, k)
@@ -533,14 +590,7 @@ module pool {
     }
   }
 
-  pure def drains(ctx: LocalContext, d: DState): Set[Transition] =
-    SLOTS.filter(k => drain_open(d, k))
-      .map(k => as_d(ctx, with_view(d, k, { ...view(d, k), drain: DrainReported, routed: false }), Set()))
-
   pure def dispatcher(ctx: LocalContext, d: DState): Set[Transition] = Set(
-    publishes(ctx, d),
-    acks(ctx, d),
-    drains(ctx, d),
     ctx.messages.map(m => on_command(ctx, d, m)).flatten(),
     if (ctx.events.contains(DrainTick)) Set(on_drain_tick(ctx, d)) else Set(),
     if (ctx.events.contains(ScanTick))
@@ -771,12 +821,14 @@ module pool {
   val no_fabrication: bool =
     d.reqs.keys().forall(id => d.reqs.get(id).state == Completed implies ghost.completed.contains(id))
 
-  /// Unknown exactly for work taken and never completed, moved only for
-  /// work never taken.
+  /// Unknown, after a settle, exactly for work taken and never completed
+  /// (a fence has no final ack, so its unknown is honest but not precise),
+  /// and moved only for work never taken.
   val settle_classes: bool = d.reqs.keys().forall(id => {
     val st = d.reqs.get(id).state
     and {
-      st == Unknown implies (ghost.taken.contains(id) and not(ghost.completed.contains(id))),
+      (st == Unknown and not(d.fenced.contains(id)))
+        implies (ghost.taken.contains(id) and not(ghost.completed.contains(id))),
       st == Moved implies not(ghost.taken.contains(id)),
     }
   })

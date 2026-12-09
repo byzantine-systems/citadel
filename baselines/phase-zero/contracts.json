@@ -37,7 +37,8 @@
       "every PropEr law of Root's model holds: policy absorption and monotonicity, spec rejection identity and generation monotonicity, fenced idempotence, bucket bounds and rate, composed noninterference",
       "the Erlang model of Root reproduces every decision and reply in the C units' differential traces",
       "a fenced intent sent across Erlang distribution has exactly one effect under lost replies and dropped connections",
-      "the console frame codec keeps its laws: round trip, chunk invariance, soundness under a shuffle with other writers, prefix stability and completeness"
+      "the console frame codec keeps its laws: round trip, chunk invariance, soundness under a shuffle with other writers, prefix stability and completeness",
+      "the dispatcher's pure core answers every trace of the Quint spec of the pool request path as the spec's dispatcher does: the same answers, open requests and routed slot counters after every step, every device call one the core had already emitted, and every answer class, probe outcome and settle class reached"
     ]
   },
   "orchestrator-erlang": {

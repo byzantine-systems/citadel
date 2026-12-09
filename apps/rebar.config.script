@@ -1,17 +1,18 @@
 %% The inputs the umbrella's builds and properties read from the environment:
 %% the generated ABI codec (chryso_abi's rebar.config.script), and the C and
 %% Quint trace corpora the replay properties hold the Erlang models to. The dev
-%% shell's chryso-rebar3 and the Nix checks (modules/checks.nix) set all five. A bare
+%% shell's chryso-rebar3 and the Nix checks (modules/checks.nix) set all six. A bare
 %% rebar3 run (an editor, a hook, a plain shell) gets the ones it lacks from
 %% this flake with one nix build, so it builds and tests what chryso-rebar3
-%% would. Nothing is built when all five are set, and a failed build only
+%% would. Nothing is built when all six are set, and a failed build only
 %% warns, leaving the variable unset as before.
 Wanted = [
     {"CHRYSO_ABI_GENERATED", "orchestrator-abi"},
     {"CHRYSO_ROOT_TRACES", "root-traces"},
     {"CHRYSO_JOURNAL_TRACES", "journal-traces"},
     {"CHRYSO_LIVENESS_TRACES", "liveness-traces"},
-    {"CHRYSO_QUINT_TRACES", "quint-traces"}
+    {"CHRYSO_QUINT_TRACES", "quint-traces"},
+    {"CHRYSO_QUINT_POOL_TRACES", "quint-pool-traces"}
 ],
 Missing = [{Var, Attr} || {Var, Attr} <- Wanted, os:getenv(Var) =:= false],
 Flake = filename:dirname(filename:dirname(filename:absname(SCRIPT))),

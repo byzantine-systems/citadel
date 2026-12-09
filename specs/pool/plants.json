@@ -20,8 +20,8 @@
     "to": "ack: p.req_ack, kind: e.kind"
   },
   "routed_work": {
-    "from": "DrainEntry else Work(least(queued(d, k)))",
-    "to": "DrainEntry else Work(least(d.reqs.keys().filter(id => d.reqs.get(id).state == Queued)))"
+    "from": "DrainEntry else Work(oldest(d, queued(d, k)))",
+    "to": "DrainEntry else Work(oldest(d, d.reqs.keys().filter(id => d.reqs.get(id).state == Queued)))"
   },
   "drain_gate": {
     "from": "v.routed and r.drained and v.known_ack >= r.seq",

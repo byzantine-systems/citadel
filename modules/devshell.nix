@@ -117,10 +117,11 @@
           journal=$(nix build --no-link --print-out-paths "$DEVENV_ROOT#journal-traces")
           liveness=$(nix build --no-link --print-out-paths "$DEVENV_ROOT#liveness-traces")
           quint=$(nix build --no-link --print-out-paths "$DEVENV_ROOT#quint-traces")
+          pool=$(nix build --no-link --print-out-paths "$DEVENV_ROOT#quint-pool-traces")
           cd "$DEVENV_ROOT/apps"
           CHRYSO_ABI_GENERATED="$generated" CHRYSO_ROOT_TRACES="$root" \
             CHRYSO_JOURNAL_TRACES="$journal" CHRYSO_LIVENESS_TRACES="$liveness" CHRYSO_QUINT_TRACES="$quint" \
-            exec rebar3 "$@"
+            CHRYSO_QUINT_POOL_TRACES="$pool" exec rebar3 "$@"
         '';
 
         enterShell = ''
