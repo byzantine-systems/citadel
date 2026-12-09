@@ -1,0 +1,34 @@
+{
+  "one_answer": {
+    "from": "    if (terminal(d.reqs.get(id).state)) d\n    else { ...d, reqs: d.reqs.setBy(id, r => { ...r, state: st }) }",
+    "to": "    { ...d, reqs: d.reqs.setBy(id, r => { ...r, state: st }) }"
+  },
+  "no_fabrication": {
+    "from": "      | Work(id) => with_view(restate(d, id, Published(seq)), k, { ...v, head: seq, out: NoOut })",
+    "to": "      | Work(id) => with_view(finish(d, id, Completed), k, { ...v, head: seq, out: NoOut })"
+  },
+  "settle_classes": {
+    "from": "      | Active(s) => finish(acc, id, if (s <= p.req_ack) Unknown else Moved)",
+    "to": "      | Active(s) => finish(acc, id, if (s < p.req_ack) Unknown else Moved)"
+  },
+  "credit": {
+    "from": "if (p.req_head - p.req_ack + reserve_of(kind) >= CAPACITY)",
+    "to": "if (p.req_head - p.req_ack > CAPACITY)"
+  },
+  "announce_first": {
+    "from": "ack: p.req_ack + 1, kind: e.kind",
+    "to": "ack: p.req_ack, kind: e.kind"
+  },
+  "routed_work": {
+    "from": "DrainEntry else Work(least(queued(d, k)))",
+    "to": "DrainEntry else Work(least(d.reqs.keys().filter(id => d.reqs.get(id).state == Queued)))"
+  },
+  "drain_gate": {
+    "from": "v.routed and r.drained and v.known_ack >= r.seq",
+    "to": "v.routed and v.known_ack >= r.seq"
+  },
+  "one_out": {
+    "from": "      v.out == NoOut,\n",
+    "to": ""
+  }
+}

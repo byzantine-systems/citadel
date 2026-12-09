@@ -1,4 +1,5 @@
-"""Gate for the Quint spec of Root in specs/root.
+"""Gate for a Quint spec under specs/ (Root's in specs/root, the pool's in
+specs/pool).
 
 Every module typechecks, every `run` test passes, the laws in `safety` show
 no counterexample over the sampled walks while every witness is reached, and
@@ -10,11 +11,18 @@ Negative controls, run on copies of the spec (recorded here): an added
 witness no step reaches fails the walk naming it, and a law missing from
 plants.json fails before anything runs.
 
-Usage: check-quint-spec.py QUINT SPEC_DIR SAMPLES STEPS SEED
+A spec imports shared libraries from specs/vendor, so a plant's copy takes
+the spec directory and, when there is one, the vendor directory beside it.
+
+Usage: check-quint-spec.py QUINT SPEC_DIR SPEC MAIN_FILE MAIN TEST_FILE SAMPLES STEPS SEED
+SPEC holds `val safety`, the witnesses and the planted text, MAIN_FILE and
+MAIN name the module the walks run, TEST_FILE the run tests (its module is
+its file name).
 """
 
 import json
 import logging
+from dataclasses import dataclass
 import re
 import shutil
 import subprocess
@@ -25,8 +33,20 @@ from pathlib import Path
 
 log = logging.getLogger("check-quint-spec")
 
-MODULES = ("root.qnt", "root_image.qnt", "root_small.qnt", "root_test.qnt")
 WITNESSED = re.compile(r"^(\w+) was witnessed in (\d+) trace\(s\)", re.MULTILINE)
+
+
+@dataclass(frozen=True, slots=True)
+class Spec:
+    binary: str
+    spec: str
+    main_file: str
+    main: str
+    test_file: str
+
+
+def modules(spec_dir: Path) -> list[str]:
+    return sorted(p.name for p in spec_dir.glob("*.qnt"))
 
 
 def quint(binary: str, cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -39,7 +59,7 @@ def laws_of(spec: str) -> list[str]:
     """The conjuncts of `val safety`, in order."""
     body = re.search(r"val safety: bool = and \{(.*?)\}", spec, re.DOTALL)
     if body is None:
-        raise SystemExit("root.qnt has no `val safety` conjunction")
+        raise SystemExit("the spec has no `val safety` conjunction")
     return [name.strip() for name in body.group(1).split(",") if name.strip()]
 
 
@@ -49,7 +69,7 @@ def witnesses_of(spec: str) -> list[str]:
 
 def typecheck(binary: str, spec_dir: Path) -> bool:
     ok = True
-    for module in MODULES:
+    for module in modules(spec_dir):
         out = quint(binary, spec_dir, "typecheck", module)
         text = out.stdout + out.stderr
         if out.returncode != 0 or "Error [QNT" in text or "error:" in text:
@@ -58,8 +78,8 @@ def typecheck(binary: str, spec_dir: Path) -> bool:
     return ok
 
 
-def tests(binary: str, spec_dir: Path) -> bool:
-    out = quint(binary, spec_dir, "test", "root_test.qnt", "--main", "root_test")
+def tests(s: Spec, spec_dir: Path) -> bool:
+    out = quint(s.binary, spec_dir, "test", s.test_file, "--main", Path(s.test_file).stem)
     text = out.stdout + out.stderr
     if out.returncode != 0 or "passing" not in text or "failing" in text:
         log.error("quint test failed\n%s", text)
@@ -68,15 +88,15 @@ def tests(binary: str, spec_dir: Path) -> bool:
 
 
 def walk(
-    binary: str, spec_dir: Path, run: tuple[str, ...], laws: list[str], seen: list[str]
+    s: Spec, spec_dir: Path, run: tuple[str, ...], laws: list[str], seen: list[str]
 ) -> bool:
     out = quint(
-        binary,
+        s.binary,
         spec_dir,
         "run",
-        "root_small.qnt",
+        s.main_file,
         "--main",
-        "root_small",
+        s.main,
         "--invariants",
         *laws,
         "--witnesses",
@@ -97,24 +117,26 @@ def walk(
 
 
 def kills(
-    binary: str, spec_dir: Path, run: tuple[str, ...], law: str, plant: dict[str, str]
+    s: Spec, spec_dir: Path, run: tuple[str, ...], law: str, plant: dict[str, str]
 ) -> str | None:
     """None when `law` reports the planted defect, else why not."""
     with tempfile.TemporaryDirectory(prefix=f"plant-{law}-") as tmp:
-        copy = Path(tmp)
-        for module in MODULES:
-            shutil.copy(spec_dir / module, copy / module)
-        spec = (copy / "root.qnt").read_text()
-        if spec.count(plant["from"]) != 1:
-            return f"its text occurs {spec.count(plant['from'])} times in root.qnt"
-        (copy / "root.qnt").write_text(spec.replace(plant["from"], plant["to"]))
+        copy = Path(tmp) / spec_dir.resolve().name
+        shutil.copytree(spec_dir, copy)
+        vendor = spec_dir.resolve().parent / "vendor"
+        if vendor.is_dir():
+            shutil.copytree(vendor, Path(tmp) / "vendor")
+        text = (copy / s.spec).read_text()
+        if text.count(plant["from"]) != 1:
+            return f"its text occurs {text.count(plant['from'])} times in {s.spec}"
+        (copy / s.spec).write_text(text.replace(plant["from"], plant["to"]))
         out = quint(
-            binary,
+            s.binary,
             copy,
             "run",
-            "root_small.qnt",
+            s.main_file,
             "--main",
-            "root_small",
+            s.main,
             "--invariant",
             law,
             *run,
@@ -126,9 +148,9 @@ def kills(
         return f"survived\n{text[-600:]}"
 
 
-def main(binary: str, spec_dir: Path, samples: str, steps: str, seed: str) -> int:
+def main(s: Spec, spec_dir: Path, samples: str, steps: str, seed: str) -> int:
     run = ("--max-samples", samples, "--max-steps", steps, "--seed", seed)
-    spec = (spec_dir / "root.qnt").read_text()
+    spec = (spec_dir / s.spec).read_text()
     laws = laws_of(spec)
     seen = witnesses_of(spec)
     plants: dict[str, dict[str, str]] = json.loads(
@@ -141,16 +163,16 @@ def main(binary: str, spec_dir: Path, samples: str, steps: str, seed: str) -> in
             sorted(set(plants) - set(laws)),
         )
         return 1
-    if not (typecheck(binary, spec_dir) and tests(binary, spec_dir)):
+    if not (typecheck(s.binary, spec_dir) and tests(s, spec_dir)):
         return 1
-    if not walk(binary, spec_dir, run, laws, seen):
+    if not walk(s, spec_dir, run, laws, seen):
         return 1
     with ThreadPoolExecutor() as pool:
         verdicts = dict(
             zip(
                 laws,
                 pool.map(
-                    lambda law: kills(binary, spec_dir, run, law, plants[law]), laws
+                    lambda law: kills(s, spec_dir, run, law, plants[law]), laws
                 ),
                 strict=True,
             )
@@ -168,6 +190,13 @@ def main(binary: str, spec_dir: Path, samples: str, steps: str, seed: str) -> in
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(name)s: %(message)s")
-    if len(sys.argv) != 6:
+    if len(sys.argv) != 10:
         raise SystemExit(__doc__)
-    sys.exit(main(sys.argv[1], Path(sys.argv[2]), *sys.argv[3:6]))
+    binary, spec_dir, spec, main_file, main_module, test_file = sys.argv[1:7]
+    sys.exit(
+        main(
+            Spec(binary, spec, main_file, main_module, test_file),
+            Path(spec_dir),
+            *sys.argv[7:10],
+        )
+    )

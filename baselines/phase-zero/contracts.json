@@ -464,6 +464,14 @@
       "each law kills its planted defect in a copy of the spec"
     ]
   },
+  "quint-pool-spec": {
+    "kind": "pure",
+    "protects": [
+      "every module of the pool request path spec typechecks and every run test passes, among them a lost wake recovered only by the scan",
+      "the answer, settle, credit, announce, routing, drain and one-out laws show no counterexample over 10000 sampled walks of 100 steps while every witness is reached",
+      "each law kills its planted defect in a copy of the spec"
+    ]
+  },
   "quint-verify": {
     "kind": "pure",
     "protects": [

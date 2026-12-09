@@ -1,6 +1,8 @@
 # The Quint spec of Root's restart policy, command fence and slots
-# (specs/root). quint-spec is its gate, quint-verify the bounded model check,
-# and quint-traces the ITF corpus the C, Erlang and Python models replay.
+# (specs/root), and of the pool request path (specs/pool). quint-spec and
+# quint-pool-spec are their gates, quint-verify the bounded model check,
+# quint-traces and quint-pool-traces the ITF corpora the C, Erlang and Python
+# models replay.
 # nixpkgs' quint bundles Apalache and the Rust evaluator, so nothing is fetched.
 {
   perSystem =
@@ -43,6 +45,38 @@
                "$f" > /dev/null; then
             jq -S '${normalise}' "$f" > ${dir}/itf/$(basename "$f")
           fi
+        done
+      '';
+      pool = pkgs.lib.fileset.toSource {
+        root = ../specs;
+        fileset = pkgs.lib.fileset.unions [
+          (pkgs.lib.fileset.fileFilter (file: file.hasExt "qnt") ../specs/pool)
+          ../specs/pool/plants.json
+          (pkgs.lib.fileset.fileFilter (file: file.hasExt "qnt") ../specs/vendor)
+          ../specs/vendor/choreo/LICENSE
+        ];
+      };
+      inPool = ''
+        export HOME=$TMPDIR
+        cp -r ${pool} specs
+        chmod -R u+w specs
+        cd specs/pool
+      '';
+      # Walks from a fixed seed plus every run test of pool_test.qnt, named so
+      # that the library's own tests, which the import brings along, stay out.
+      poolTraces = dir: ''
+        mkdir -p ${dir}/raw ${dir}/itf
+        quint run pool.qnt --main pool --mbt --seed 0x5eed \
+          --max-samples 64 --n-traces 64 --max-steps 60 \
+          --out-itf "${dir}/raw/trace_{seq}.itf.json" > ${dir}/run.log
+        quint test pool_test.qnt --main pool_test \
+          --match "^($(grep -o '^  run [a-zA-Z]*Test' pool_test.qnt | cut -d' ' -f4 | paste -sd'|'))$" \
+          --out-itf "${dir}/raw/test_{test}.itf.json" > ${dir}/test.log
+        for f in ${dir}/raw/*.itf.json; do
+          jq -S 'del(."#meta".timestamp, ."#meta".description)
+                 | .vars |= map(sub("^pool::"; ""))
+                 | .states |= map(with_entries(.key |= sub("^pool::"; "")))' \
+            "$f" > ${dir}/itf/$(basename "$f")
         done
       '';
     in
@@ -90,7 +124,42 @@
           }
           ''
             ${inSpec}
-            python3 ${../nix/check-quint-spec.py} ${pkgs.lib.getExe pkgs.quint} . 10000 100 7
+            python3 ${../nix/check-quint-spec.py} ${pkgs.lib.getExe pkgs.quint} . \
+              root.qnt root_small.qnt root_small root_test.qnt 10000 100 7
+            touch $out
+          '';
+
+      # The pool's request path (specs/pool), a Choreo machine. It imports the
+      # vendored library from specs/vendor, so the copy keeps both side by side.
+      packages.quint-pool-traces =
+        pkgs.runCommand "chrysopolis-quint-pool-traces"
+          {
+            nativeBuildInputs = [
+              pkgs.quint
+              pkgs.jq
+            ];
+          }
+          ''
+            ${inPool}
+            ${poolTraces "$TMPDIR/first"}
+            ${poolTraces "$TMPDIR/second"}
+            diff -r $TMPDIR/first/itf $TMPDIR/second/itf
+            count=$(ls $TMPDIR/first/itf | wc -l)
+            [ "$count" -eq $((64 + $(grep -c '^  run [a-zA-Z]*Test' pool_test.qnt))) ]
+            mkdir -p $out
+            cp $TMPDIR/first/itf/*.itf.json $out/
+            printf 'quint-pool-traces 1\ncount %s\n' "$count" > $out/manifest.txt
+          '';
+
+      checks.quint-pool-spec =
+        pkgs.runCommand "chrysopolis-quint-pool-spec"
+          {
+            nativeBuildInputs = [ pkgs.python3 ];
+          }
+          ''
+            ${inPool}
+            python3 ${../nix/check-quint-spec.py} ${pkgs.lib.getExe pkgs.quint} . \
+              pool.qnt pool.qnt pool pool_test.qnt 10000 100 7
             touch $out
           '';
 
