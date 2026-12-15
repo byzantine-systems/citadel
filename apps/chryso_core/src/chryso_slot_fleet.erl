@@ -50,6 +50,8 @@ Laws (`prop_slot_fleet`), each with the planted defect that breaks it:
   highest taken instead)
 - P1: no workload is placed again once its slots were quarantined
   `poison_budget` times, until pardoned (the tally never consulted)
+- W1: the wake names the earliest slot deadline, with or without a command
+  out (no timer while one is out)
 - R1: after adoption no workload owns two slots, and every adopted slot's
   owner is the workload its identity named at the generation Root shows
   live or quarantined (a stopped slot adopted)
@@ -235,16 +237,14 @@ ready_cond(L, Now) ->
     ),
     C.
 
+%% Every slot's own deadline, and a wait while a command is out (law W1).
 wake(#{slots := Slots} = M) ->
-    case phase(M) of
-        in_flight ->
-            chryso_wake:wait();
-        idle ->
-            case [At || _ := L <- Slots, At <- [chryso_slot_life:wake(L)], At =/= none] of
-                [] -> chryso_wake:converged();
-                Ats -> chryso_wake:at(lists:min(Ats), retry)
-            end
-    end.
+    Timers = [
+        chryso_wake:at(At, retry)
+     || _ := L <- Slots, At <- [chryso_slot_life:wake(L)], At =/= none
+    ],
+    Pending = [chryso_wake:wait() || phase(M) =:= in_flight],
+    chryso_wake:all(Pending ++ Timers).
 
 -doc "`in_flight` while any slot has a command out.".
 -spec phase(model()) -> chryso_reconciler:phase().

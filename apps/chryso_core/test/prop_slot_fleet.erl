@@ -20,6 +20,12 @@ keeps that pair as the witness that the product is not everything.
 | P1 poison | a pardon that does not clear the tally | prop_poison_budget |
 | R1 adoption | a stopped slot's identity adopted | prop_adoption |
 | R1 adoption | a workload adopted by every slot naming it | prop_adoption |
+| W1 wake | no timer while a command is out (S41) | prop_wake_is_the_earliest_deadline |
+| W1 wake | the latest slot deadline kept | prop_wake_is_the_earliest_deadline |
+
+W1: the wake names the earliest of the slots' own deadlines, with or
+without a command out, and waits exactly while one is out.
+`prop_wake_reaches_a_deadline_in_flight` is its reach claim.
 """.
 -include_lib("proper/include/proper.hrl").
 
@@ -30,7 +36,9 @@ keeps that pair as the witness that the product is not everything.
     prop_lowest_free_slot/0,
     prop_budget_holds/0,
     prop_poison_budget/0,
-    prop_adoption/0
+    prop_adoption/0,
+    prop_wake_is_the_earliest_deadline/0,
+    prop_wake_reaches_a_deadline_in_flight/0
 ]).
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
 
@@ -168,6 +176,63 @@ prop_slots_commute() ->
             aggregate(Phases, Serial =:= Mixed)
         end
     ).
+
+%% W1, judged against each slot's own deadline, never the fleet's fold.
+prop_wake_is_the_earliest_deadline() ->
+    ?FORALL(
+        {Ts, Seed},
+        {traces(), integer()},
+        begin
+            M = run(fleet(unlimited), interleave(Ts, Seed)),
+            {Flight, Want, Wake} = wake_case(M),
+            #{wait := Wait} = chryso_wake:view(Wake),
+            ?WHENFAIL(
+                io:format("wake ~p, earliest ~p, ~p~n", [chryso_wake:view(Wake), Want, Flight]),
+                aggregate(
+                    [{Flight, Want =/= none}],
+                    chryso_wake:next(Wake) =:= Want andalso Wait =:= (Flight =:= in_flight)
+                )
+            )
+        end
+    ).
+
+%% One batch picked at size 10: a resize does not reach into `traces/0`.
+prop_wake_reaches_a_deadline_in_flight() ->
+    proper:numtests(
+        1,
+        ?FORALL(
+            Cases,
+            ?LET(
+                _Draw,
+                exactly(batch),
+                [element(2, proper_gen:pick({traces(), integer()}, 10)) || _ <- lists:seq(1, 60)]
+            ),
+            begin
+                Seen = [
+                    {Flight, Want =/= none}
+                 || {Ts, Seed} <- Cases,
+                    {Flight, Want, _} <- [wake_case(run(fleet(unlimited), interleave(Ts, Seed)))]
+                ],
+                ?WHENFAIL(
+                    io:format("seen ~p of ~p~n", [lists:usort(Seen), length(Cases)]),
+                    lists:member({in_flight, true}, Seen)
+                )
+            end
+        )
+    ).
+
+wake_case(M) ->
+    #{wake := Wake} = chryso_slot_fleet:report(M),
+    Ats = [
+        At
+     || _ := L <- chryso_slot_fleet:slots(M), At <- [chryso_slot_life:wake(L)], At =/= none
+    ],
+    Want =
+        case Ats of
+            [] -> none;
+            _ -> lists:min(Ats)
+        end,
+    {chryso_slot_fleet:phase(M), Want, Wake}.
 
 %% Two ready slots and a budget of one: whichever release is admitted
 %% first wins, so the two orders end differently.
