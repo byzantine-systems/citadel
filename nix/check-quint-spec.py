@@ -22,13 +22,13 @@ its file name).
 
 import json
 import logging
-from dataclasses import dataclass
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 
 log = logging.getLogger("check-quint-spec")
@@ -79,7 +79,9 @@ def typecheck(binary: str, spec_dir: Path) -> bool:
 
 
 def tests(s: Spec, spec_dir: Path) -> bool:
-    out = quint(s.binary, spec_dir, "test", s.test_file, "--main", Path(s.test_file).stem)
+    out = quint(
+        s.binary, spec_dir, "test", s.test_file, "--main", Path(s.test_file).stem
+    )
     text = out.stdout + out.stderr
     if out.returncode != 0 or "passing" not in text or "failing" in text:
         log.error("quint test failed\n%s", text)
@@ -171,9 +173,7 @@ def main(s: Spec, spec_dir: Path, samples: str, steps: str, seed: str) -> int:
         verdicts = dict(
             zip(
                 laws,
-                pool.map(
-                    lambda law: kills(s, spec_dir, run, law, plants[law]), laws
-                ),
+                pool.map(lambda law: kills(s, spec_dir, run, law, plants[law]), laws),
                 strict=True,
             )
         )

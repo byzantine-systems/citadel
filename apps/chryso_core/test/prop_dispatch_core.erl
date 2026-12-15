@@ -949,7 +949,11 @@ prop_a_drain_spares_the_out_request() ->
         begin
             M1 = submitted_to(G),
             {Drain, M2} = chryso_dispatch_core:step({drain, 0, G}, M1),
-            Answer = if Landed -> {ok, 1}; true -> {full, 0} end,
+            Answer =
+                if
+                    Landed -> {ok, 1};
+                    true -> {full, 0}
+                end,
             {After, _} = chryso_dispatch_core:step({published, 0, G, 1, Answer}, M2),
             Replies = [A || {reply, 1, A} <- Drain ++ After],
             ?WHENFAIL(

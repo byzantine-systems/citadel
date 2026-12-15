@@ -252,10 +252,11 @@ feed_one({routes, Routes}, #{fed_routes := Routes} = At) ->
     {ok, At};
 feed_one(Input, #{core := Core, out := Out} = At) ->
     {Effects, Core1} = chryso_dispatch_core:step(Input, Core),
-    At1 = case Input of
-        {routes, R} -> At#{fed_routes := R};
-        _ -> At
-    end,
+    At1 =
+        case Input of
+            {routes, R} -> At#{fed_routes := R};
+            _ -> At
+        end,
     absorb(Effects, At1#{core := Core1, out := Out}).
 
 absorb([], At) ->
@@ -380,7 +381,10 @@ page(Sys, K) -> maps:get(K, maps:get(<<"pages">>, maps:get(<<"extensions">>, Sys
 routed(Sys) -> lists:sort([K || K := V <- slots(Sys), maps:get(<<"routed">>, V)]).
 
 routes(Sys) ->
-    [#{slot => K, class => ?CLASS, generation => maps:get(<<"gen">>, view(Sys, K))} || K <- routed(Sys)].
+    [
+        #{slot => K, class => ?CLASS, generation => maps:get(<<"gen">>, view(Sys, K))}
+     || K <- routed(Sys)
+    ].
 
 %% A completion window as the port reads it from the page.
 window(K, Page, At) ->
@@ -398,7 +402,12 @@ window(K, Page, At) ->
     }.
 
 entry({variant, <<"Finished">>, Name}, K, G, At) ->
-    #{kind => work, request_id => id_of({variant, <<"Work">>, Name}, K, G, At), status => ok, payload => <<>>};
+    #{
+        kind => work,
+        request_id => id_of({variant, <<"Work">>, Name}, K, G, At),
+        status => ok,
+        payload => <<>>
+    };
 entry({variant, <<"Drained">>, _}, K, G, _At) ->
     #{kind => drained, request_id => drain_id(K, G)}.
 
@@ -413,15 +422,17 @@ observed(Sys, #{core := Core, answers := CoreAnswers, ids := Ids}) ->
      || #{<<"id">> := Id, <<"state">> := St} <- maps:get(<<"answers">>, D)
     ]),
     GotAnswers = #{maps:get(Id, Name, Id) => class(A) || Id := A <- CoreAnswers},
-    SpecOpen = #{
-        Id => S
-     || Id := #{<<"state">> := St} <- maps:get(<<"reqs">>, D), {open, S} <- [open_state(St)]
-    },
+    SpecOpen =
+        #{
+            Id => S
+         || Id := #{<<"state">> := St} <- maps:get(<<"reqs">>, D), {open, S} <- [open_state(St)]
+        },
     GotOpen = #{maps:get(Id, Name, Id) => S || Id := S <- core_open(View)},
     %% A slot no longer routed publishes nothing until a new generation
     %% resets it, so its counters are not compared (a settle pins `head`
     %% in the core and not in the spec). Its effects still are.
-    SpecSlots = #{K => counters(V) || K := V <- maps:get(<<"slots">>, D), maps:get(<<"routed">>, V)},
+    SpecSlots =
+        #{K => counters(V) || K := V <- maps:get(<<"slots">>, D), maps:get(<<"routed">>, V)},
     GotSlots = #{K => core_counters(K, View) || K := _ <- SpecSlots},
     if
         SpecAnswers =/= GotAnswers -> {error, {answers, {spec, SpecAnswers}, {core, GotAnswers}}};
