@@ -23,9 +23,8 @@ fires and its next read settles what happened.
 - A command still queued when its deadline passes is dropped unsent.
 - A PPC blocks the whole TCB, and a call blocks this process, so the
   controller only ever sends requests and takes the answers as messages.
-- The port counts the commands each controller hands it, for the newest
-  controller only, so the count stays one entry. `received/2` lets a
-  controller check that it sent exactly what it decided.
+- The port counts the commands each sender hands it, one monitored entry
+  per live sender, so a controller can check it sent exactly what it decided.
 """.
 -behaviour(gen_server).
 
@@ -47,7 +46,9 @@ fires and its next read settles what happened.
 -define(NAME, ?MODULE).
 -define(META, #{domain => [chryso, orchestrator]}).
 
--type state() :: #{device := module(), received := {pid(), non_neg_integer()} | none}.
+-doc "Each live sender's monitor and the commands it handed over.".
+-type received() :: #{pid() => {reference(), pos_integer()}}.
+-type state() :: #{device := module(), received := received()}.
 
 -doc "A command's answer: Root's result, or why there is none.".
 -type answer() :: {ok, chryso_lifecycle:result()} | {not_sent, expired | {open, term()}} | lost.
@@ -129,7 +130,7 @@ sync(Timeout) ->
 -doc false.
 -spec init(module()) -> {ok, state()}.
 init(Device) ->
-    {ok, #{device => Device, received => none}}.
+    {ok, #{device => Device, received => #{}}}.
 
 -doc false.
 -spec handle_call(term(), gen_server:from(), state()) -> {reply, term(), state()}.
@@ -171,8 +172,8 @@ handle_call(sync, _From, State) ->
 handle_call({received, Pid}, _From, #{received := Received} = State) ->
     Count =
         case Received of
-            {Pid, N} -> N;
-            _ -> 0
+            #{Pid := {_Mon, N}} -> N;
+            #{} -> 0
         end,
     {reply, Count, State};
 handle_call(_Other, _From, State) ->
@@ -184,13 +185,21 @@ handle_cast(Other, State) ->
     ?LOG_WARNING(#{what => unexpected, type => cast, content => Other}, ?META),
     {noreply, State}.
 
-%% A new controller incarnation replaces the old one's count.
--spec count(pid(), {pid(), non_neg_integer()} | none) -> {pid(), non_neg_integer()}.
-count(Pid, {Pid, N}) -> {Pid, N + 1};
-count(Pid, _Other) -> {Pid, 1}.
+%% One entry per live sender, dropped on its 'DOWN'.
+-spec count(pid(), received()) -> received().
+count(Pid, Received) ->
+    case Received of
+        #{Pid := {Mon, N}} -> Received#{Pid := {Mon, N + 1}};
+        #{} -> Received#{Pid => {erlang:monitor(process, Pid), 1}}
+    end.
 
 -doc false.
 -spec handle_info(term(), state()) -> {noreply, state()}.
+handle_info({'DOWN', Mon, process, Pid, _Reason}, #{received := Received} = State) ->
+    case Received of
+        #{Pid := {Mon, _N}} -> {noreply, State#{received := maps:remove(Pid, Received)}};
+        #{} -> {noreply, State}
+    end;
 handle_info(Info, State) ->
     ?LOG_WARNING(#{what => unexpected, type => info, content => Info}, ?META),
     {noreply, State}.
