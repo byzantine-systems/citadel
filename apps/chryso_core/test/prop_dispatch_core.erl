@@ -25,6 +25,7 @@ Every law is checked after every step:
 | one command out per slot | a second publish before the first is answered | prop_dispatch_laws (one_out) |
 | never published after its deadline | the deadline check before publishing dropped | prop_dispatch_laws (deadline) |
 | replay | an effect computed from state outside the input (a counter in the process dictionary) | prop_dispatch_laws (replay) |
+| caller ids stay below the DRAIN ids | the id bound dropped from the submit | prop_a_caller_id_is_below_the_drain_ids |
 | G1 gate | the ledger fact left out of the gate | prop_dispatch_laws (g4) |
 | G1 gate | drained reported on the fence alone | prop_dispatch_laws (g1) |
 | G3 fence | work published after the DRAIN | prop_dispatch_laws (g3) |
@@ -50,7 +51,7 @@ each effect kind occurs across the generated histories.
 
 -export([prop_dispatch_laws/0, prop_every_answer_is_reached/0, prop_an_old_page_answers_nothing/0]).
 -export([prop_a_drain_spares_the_out_request/0, prop_a_completion_lands_its_publish/0]).
--export([prop_a_late_drain_changes_nothing/0]).
+-export([prop_a_late_drain_changes_nothing/0, prop_a_caller_id_is_below_the_drain_ids/0]).
 %% The simulated pool, for laws over dispatcher histories elsewhere
 %% (`prop_pool_metrics` M6): `run/2`'s world keeps every step's model,
 %% newest first, under `models`.
@@ -1091,3 +1092,30 @@ norm_keys(Seen) ->
 reduce({reply, ok, _}) -> {reply, ok};
 reduce({reply, failed, _}) -> {reply, failed};
 reduce(K) -> K.
+
+%% A DRAIN entry's id is `2^63 + (K bsl 40) + G`, so a submit under an id
+%% from 2^63 up is refused as a caller bug, and the last id below it is
+%% taken.
+prop_a_caller_id_is_below_the_drain_ids() ->
+    ?FORALL(
+        {Over, Under},
+        {oneof([0, 1, range(0, 1 bsl 44)]), oneof([1, 2, range(1, 1 bsl 62)])},
+        begin
+            Core = chryso_dispatch_core:new(
+                #{slot_max => 13, keep => 8, burst => 64, window => 1000}, 0
+            ),
+            Submit = fun(Id) ->
+                raises:outcome(fun() ->
+                    element(
+                        1,
+                        chryso_dispatch_core:step(
+                            {submit, Id, 0, #{workload => 1, payload => <<>>}, 1000, 0}, Core
+                        )
+                    )
+                end)
+            end,
+            {raised, function_clause} =:= Submit((1 bsl 63) + Over) andalso
+                {returned, [{reply, (1 bsl 63) - Under, {rejected, noslot}}]} =:=
+                    Submit((1 bsl 63) - Under)
+        end
+    ).

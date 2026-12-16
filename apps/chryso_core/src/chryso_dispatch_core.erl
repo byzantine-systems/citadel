@@ -108,6 +108,9 @@ Laws (`prop_dispatch_core`), each with the planted defect that breaks it:
 -export([new/2, step/2, replay/2, view/1, pending/1, in_flight/1, stats/2]).
 -export_type([model/0, input/0, effect/0, answer/0, config/0, request/0]).
 
+%% DRAIN entries take their request ids from here up.
+-define(DRAIN_IDS, (1 bsl 63)).
+
 -doc "The dispatcher's bounds and rate.".
 -type config() :: #{
     slot_max := pos_integer(),
@@ -348,7 +351,10 @@ pending(#{slots := Slots}) ->
 
 %% --- absorbing one input ------------------------------------------------------
 
-absorb({submit, Id, Class, Request, Deadline, Now}, M) ->
+%% A caller's id below the DRAIN ids: any other is a shell bug.
+absorb({submit, Id, Class, Request, Deadline, Now}, M) when
+    is_integer(Id), Id > 0, Id < ?DRAIN_IDS
+->
     submit(Id, Class, Request, Deadline, M#{now := max(Now, maps:get(now, M))});
 absorb({cancel, Id}, M) ->
     cancel(Id, cancel, M);
@@ -684,7 +690,7 @@ finish_settle(K, G, Ack, #{slots := Slots, requests := Reqs} = M) ->
 
 %% A DRAIN entry's request id: its own id space (the top bit set), apart
 %% from every caller's id, and one per slot and generation.
-drain_id(K, G) -> (1 bsl 63) + (K bsl 40) + (G band ((1 bsl 40) - 1)).
+drain_id(K, G) -> ?DRAIN_IDS + (K bsl 40) + (G band ((1 bsl 40) - 1)).
 
 draining(K, #{slots := Slots}) ->
     case Slots of
