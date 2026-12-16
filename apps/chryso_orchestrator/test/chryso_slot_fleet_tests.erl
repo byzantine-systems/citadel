@@ -17,6 +17,7 @@ other help, then serves an echo through `chryso_dispatch`, and a fault
 | a hang report never sent to the fleet | a_hung_worker_is_replaced |
 | a restarted fleet not adopting from the identity | a_restarted_fleet_adopts_and_fences |
 | an adopted slot declared ready at its old generation | a_restarted_fleet_adopts_and_fences |
+| the keeper and operator ahead of the fleet in `chryso_pool_sup` | liveness_crashes_leave_workloads_alone |
 """.
 -include_lib("eunit/include/eunit.hrl").
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
@@ -231,7 +232,8 @@ hang_cleanup([Root, Pool]) ->
 hang_test_() ->
     {foreach, fun hang_setup/0, fun hang_cleanup/1, [
         fun a_hung_worker_is_replaced/1,
-        fun a_busy_worker_is_left_alone/1
+        fun a_busy_worker_is_left_alone/1,
+        fun liveness_crashes_leave_workloads_alone/1
     ]}.
 
 a_hung_worker_is_replaced(_) ->
@@ -246,6 +248,24 @@ a_busy_worker_is_left_alone(_) ->
     ok = chryso_fake_pool:mode(0, spin),
     timer:sleep(600),
     ?_assertEqual({ready, G0}, {phase(0), gen(0)}).
+
+%% A crash of the keeper, the operator or a slot controller leaves the slot
+%% ready at its generation, under the same fleet process.
+liveness_crashes_leave_workloads_alone(_) ->
+    G0 = gen(0),
+    Fleet = whereis(chryso_pool_fleet),
+    Names = [chryso_slot_keeper, chryso_pool_operator, chryso_slots:name(0)],
+    Seen = [
+        begin
+            Old = whereis(Name),
+            kill(Old),
+            Back = until(fun() -> is_pid(whereis(Name)) andalso whereis(Name) =/= Old end),
+            timer:sleep(200),
+            {Name, Back, phase(0), gen(0), whereis(chryso_pool_fleet) =:= Fleet}
+        end
+     || Name <- Names
+    ],
+    ?_assertEqual([{Name, ok, ready, G0, true} || Name <- Names], Seen).
 
 %% --- drains ------------------------------------------------------------------------
 

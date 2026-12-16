@@ -1,30 +1,33 @@
 -module(chryso_pool_sup).
 -moduledoc """
-The pool, `rest_for_one`, in dependency order:
+The pool, `rest_for_one`. A child restarts with those before it only when
+it cannot run on from their new incarnation:
 
 1. `chryso_pool_port`, the one owner of `/dev/chrysopool`.
-2. `chryso_slot_sup`, the slot controllers, which read and bump through it.
-3. `chryso_slot_keeper`, which starts and watches them.
-4. `chryso_pool_operator`, which keeps one controller per slot through it.
-5. `chryso_pool_fleet`, the slot lifecycle (`chryso_slot_fleet`): which
+2. `chryso_pool_fleet`, the slot lifecycle (`chryso_slot_fleet`): which
    workload runs where, committed and started through the ports.
-6. `chryso_dispatch`, which routes work to the slots the lifecycle has
+3. `chryso_dispatch`, which routes work to the slots the lifecycle has
    ready.
-7. `chryso_metrics_sup`, which keeps `chryso_metrics`, the sampler that
-   reads all three without blocking on any (B6.11), and keeps its crashes
-   out of this supervisor's intensity.
+4. `chryso_slot_sup`, the slot liveness controllers.
+5. `chryso_slot_keeper`, which starts and watches them.
+6. `chryso_pool_operator`, which keeps one controller per slot through the
+   keeper and reports a hung slot to the fleet by name.
+7. `chryso_metrics_sup`, which keeps `chryso_metrics`, the sampler (B6.11),
+   and keeps its crashes out of this supervisor's intensity.
 
-A port crash restarts everything after it, each controller starting again
-from what it reads. A keeper crash restarts the keeper and the operator, and
-leaves the slot controllers running: the new keeper adopts them. An operator
-crash restarts the operator and the dispatcher; the operator reads back the
-keeper's crash times. A dispatcher crash restarts only the dispatcher: its
-callers get `{error, down}`, and work it had published runs to completion
-unanswered, since a ledger lives in exactly one incarnation. The sampler
-is last: nothing depends on it, and a crash anywhere before it restarts it
-with an empty ring, so no read in its history mixes two incarnations. Its
-own crashes restart only it, a few times, and then leave it gone: an
-observer never stops the pool it observes.
+Liveness comes after the lifecycle because a restarted fleet adopts every
+slot by STOP and a newer generation, which restarts every workload. So a
+crash of a slot controller, the keeper or the operator leaves each ready
+slot at its generation (`chryso_slot_fleet_tests`). The cost is the other
+way round: a fleet or dispatcher crash restarts the liveness side, whose
+windows read `unknown` until their first round closes.
+
+A port crash restarts everything. A dispatcher crash answers its callers
+`{error, down}`, and work it had published runs to completion unanswered,
+since a ledger lives in one incarnation. The sampler is last, so a crash
+before it restarts it with an empty ring and no read in its history mixes
+two incarnations. Its own crashes restart only it, a few times, and then
+leave it gone.
 """.
 -behaviour(supervisor).
 
@@ -49,6 +52,19 @@ init(#{device := Device, layout := Layout} = Config) ->
             shutdown => 2000
         },
         #{
+            id => chryso_pool_fleet,
+            start =>
+                {chryso_controller, start_link, [
+                    chryso_pool_fleet, chryso_slots:fleet_spec(Config)
+                ]},
+            shutdown => 2000
+        },
+        #{
+            id => chryso_dispatch,
+            start => {chryso_dispatch, start_link, [dispatch(Config)]},
+            shutdown => 2000
+        },
+        #{
             id => chryso_slot_sup,
             start => {chryso_slot_sup, start_link, [Config]},
             type => supervisor,
@@ -65,19 +81,6 @@ init(#{device := Device, layout := Layout} = Config) ->
                 {chryso_controller, start_link, [
                     chryso_pool_operator, chryso_slots:operator_spec(Config)
                 ]},
-            shutdown => 2000
-        },
-        #{
-            id => chryso_pool_fleet,
-            start =>
-                {chryso_controller, start_link, [
-                    chryso_pool_fleet, chryso_slots:fleet_spec(Config)
-                ]},
-            shutdown => 2000
-        },
-        #{
-            id => chryso_dispatch,
-            start => {chryso_dispatch, start_link, [dispatch(Config)]},
             shutdown => 2000
         },
         #{
