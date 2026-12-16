@@ -50,6 +50,8 @@ Laws (`prop_slot_fleet`), each with the planted defect that breaks it:
   highest taken instead)
 - P1: no workload is placed again once its slots were quarantined
   `poison_budget` times, until pardoned (the tally never consulted)
+- C1: a slot's `ready` condition keeps `since` at the time its status last
+  changed (the condition rebuilt at every report)
 - W1: the wake names the earliest slot deadline, with or without a command
   out (no timer while one is out)
 - R1: after adoption no workload owns two slots, and every adopted slot's
@@ -78,6 +80,7 @@ lifecycle config and the disruption budgets.
 -opaque model() :: #{
     classes := #{non_neg_integer() => non_neg_integer()},
     slots := #{non_neg_integer() => chryso_slot_life:life()},
+    conds := #{non_neg_integer() => chryso_cond:conds()},
     budgets := chryso_budget:budgets(),
     now := non_neg_integer(),
     unreadable := boolean(),
@@ -98,6 +101,7 @@ init(#{classes := Classes, life := Life, budgets := Budgets} = Params) when
             {ok, #{
                 classes => maps:from_list(lists:enumerate(0, Classes)),
                 slots => Slots,
+                conds => published(Slots, #{}, 0),
                 budgets => B,
                 now => 0,
                 unreadable => true,
@@ -165,8 +169,12 @@ adoptable(#{state := State, slot_generation := G}, G) ->
 adoptable(_Root, _G) ->
     false.
 
-%% Counts each owner whose slot moved into quarantined since Before.
-tally(Before, #{slots := After, poison := Poison} = M) ->
+%% Counts each owner whose slot moved into quarantined since Before, and
+%% publishes every slot's condition as it now stands.
+tally(Before, #{slots := After, conds := Conds, now := Now} = M) ->
+    tally_poison(Before, M#{conds := published(After, Conds, Now)}).
+
+tally_poison(Before, #{slots := After, poison := Poison} = M) ->
     Hit = [
         Owner
      || K := L <- After,
@@ -216,24 +224,18 @@ plan(#{slots := Slots} = M) ->
 
 -doc "Each slot's `ready` condition, and when to run next.".
 -spec report(model()) -> #{conditions := map(), wake := chryso_wake:wake()}.
-report(#{slots := Slots, now := Now} = M) ->
-    Conds =
-        #{
-            K => ready_cond(L, Now)
-         || K := L <- Slots
-        },
+report(#{conds := Conds} = M) ->
     #{conditions => Conds, wake => wake(M)}.
 
-ready_cond(L, Now) ->
-    {Status, Reason} =
-        case chryso_slot_life:phase(L) of
-            ready -> {true, ready};
-            unassigned -> {false, unassigned};
-            gone -> {false, gone};
-            P -> {false, P}
-        end,
+%% Set into what was published before, so `since` moves only with the
+%% status (law C1).
+published(Slots, Conds, Now) ->
+    #{K => ready_cond(L, Now, maps:get(K, Conds, chryso_cond:new())) || K := L <- Slots}.
+
+ready_cond(L, Now, Conds) ->
+    Phase = chryso_slot_life:phase(L),
     {_, C} = chryso_cond:set(
-        ready, Status, Reason, chryso_slot_life:generation(L), Now, chryso_cond:new()
+        ready, Phase =:= ready, Phase, chryso_slot_life:generation(L), Now, Conds
     ),
     C.
 
