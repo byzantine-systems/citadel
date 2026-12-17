@@ -586,6 +586,43 @@ module root {
 
   val seqEvenAndMonotone: bool = root.seq % 2 == 0 and root.seq >= prev.seq
 
+  /// A slot's fault is never resumed, and leaves it stopped, quarantined
+  /// or gone. Only a START runs a slot.
+  val slotFaultHolds: bool = match last {
+    | Fault(d) => isSlot(d.child) implies (d.decision != Resume and rec(root, d.child).state != Live)
+    | _ => true
+  }
+
+  /// A hold or a quarantine charges the slot's lifetime once.
+  val holdChargesLifetime: bool = match last {
+    | Fault(d) =>
+      (d.decision == Hold or d.decision == Quarantine) implies
+        rec(root, d.child).lifetime == rec(prev, d.child).lifetime + 1
+    | _ => true
+  }
+
+  /// An accepted STOP names the slot's own generation.
+  val stopNamesTheGeneration: bool = match last {
+    | Command(c) =>
+      (c.cmd.op == OP_STOP and c.reply.result == Ok) implies
+        word(c.cmd.args, 3) == rec(prev, word(c.cmd.args, 0)).slot_generation
+    | _ => true
+  }
+
+  /// An accepted RECLAIM names a quarantined slot's generation and leaves
+  /// it stopped, its window empty and its lifetime kept.
+  val reclaimNamesTheQuarantine: bool = match last {
+    | Command(c) =>
+      (c.cmd.op == OP_RECLAIM and c.reply.result == Ok) implies and {
+        word(c.cmd.args, 3) == rec(prev, word(c.cmd.args, 0)).slot_generation,
+        rec(prev, word(c.cmd.args, 0)).state == Quarantined,
+        rec(root, word(c.cmd.args, 0)).state == Stopped,
+        rec(root, word(c.cmd.args, 0)).window == 0,
+        rec(root, word(c.cmd.args, 0)).lifetime == rec(prev, word(c.cmd.args, 0)).lifetime,
+      }
+    | _ => true
+  }
+
   val safety: bool = and {
     budgetRespected,
     lifetimeCapped,
@@ -599,6 +636,10 @@ module root {
     talliesCountCommands,
     tokensBounded,
     seqEvenAndMonotone,
+    slotFaultHolds,
+    holdChargesLifetime,
+    stopNamesTheGeneration,
+    reclaimNamesTheQuarantine,
   }
 
   // ---------------------------------------------------------------------
@@ -719,6 +760,11 @@ module root {
     nondet op = SLOT_OPS.oneOf()
     nondet k = SLOTS.oneOf()
     send(freshCommand(root, op, k)),
+    // A slot command fresh but for its generation, one off either way.
+    nondet op = SLOT_OPS.oneOf()
+    nondet k = SLOTS.oneOf()
+    nondet dw = Set(-1, 1).oneOf()
+    send(perturbedCommand(root, op, WORDS, k, GENERATION, 0, dw)),
     nondet op = 1.to(8).oneOf()
     nondet count = Set(3, 4).oneOf()
     nondet c = CHILD_IDS.oneOf()

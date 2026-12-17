@@ -131,6 +131,22 @@ module root_test {
       .expect(wReclaimed and rec(root, 6).state == Stopped and rec(root, 6).window == 0)
       .expect(rec(root, 6).lifetime == 3 and rec(root, 6).slot_generation == 3)
 
+  /// A RECLAIM naming another generation is stale and moves nothing.
+  run reclaimAtAnotherGenerationTest =
+    init
+      .then(send(fresh(OP_START, 6)))
+      .then(fault(6))
+      .then(send(fresh(OP_START, 6)))
+      .then(fault(6))
+      .then(send(fresh(OP_START, 6)))
+      .then(fault(6))
+      .expect(decided(Quarantine))
+      .then(tick(400))
+      .then(send(perturbedCommand(root, OP_RECLAIM, WORDS, 6, GENERATION, 0, -1)))
+      .expect(answered(Stale) and rec(root, 6).state == Quarantined)
+      .then(send(perturbedCommand(root, OP_RECLAIM, WORDS, 6, GENERATION, 0, 1)))
+      .expect(answered(Stale) and rec(root, 6).window == SLOT_FAULTS)
+
   /// The window leaks one charge per LEAK_TICKS, so spaced faults only hold.
   run leakTest =
     init
