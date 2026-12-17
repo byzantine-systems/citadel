@@ -15,19 +15,11 @@ it cannot run on from their new incarnation:
 7. `chryso_metrics_sup`, which keeps `chryso_metrics`, the sampler (B6.11),
    and keeps its crashes out of this supervisor's intensity.
 
-Liveness comes after the lifecycle because a restarted fleet adopts every
-slot by STOP and a newer generation, which restarts every workload. So a
-crash of a slot controller, the keeper or the operator leaves each ready
-slot at its generation (`chryso_slot_fleet_tests`). The cost is the other
-way round: a fleet or dispatcher crash restarts the liveness side, whose
-windows read `unknown` until their first round closes.
-
-A port crash restarts everything. A dispatcher crash answers its callers
-`{error, down}`, and work it had published runs to completion unanswered,
-since a ledger lives in one incarnation. The sampler is last, so a crash
-before it restarts it with an empty ring and no read in its history mixes
-two incarnations. Its own crashes restart only it, a few times, and then
-leave it gone.
+Liveness follows the lifecycle: a restarted fleet adopts every slot by STOP
+and a newer generation, so a liveness crash must not restart it. In return
+a fleet or dispatcher crash restarts liveness, whose windows read `unknown`
+until a round closes. A port crash restarts everything. Laws R1 to R3 in
+`prop_pool_restart`.
 """.
 -behaviour(supervisor).
 
