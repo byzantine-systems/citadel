@@ -1,28 +1,21 @@
 -module(prop_dispatch_handle).
 -moduledoc """
-The dispatcher's caller handle across restarts, over the real port and the
-fake device. A run is a list of submits, submits made with an earlier
-incarnation's handle, and dispatcher restarts, held to a count of the
-submits each incarnation still owes. Slot 1 is routed and never committed,
-so an admitted submit waits until its incarnation ends.
+The dispatcher's caller handle across restarts. A run mixes submits,
+submits holding an earlier incarnation's handle, and restarts. Slot 1 is
+routed and never committed, so an admitted submit waits.
 
-- **H1**: after every command `pending` is the number of submits this
-  incarnation admitted and has not answered.
-- **H2**: a submit with an earlier incarnation's handle is refused and
-  moves no count: `{error, down}`, or `{busy, pending}` when that
-  incarnation died with every place taken, since its places died with it.
-- **H3**: a submit past the bound answers `{busy, pending}`, and a restart
+- **H1**: `pending` is the submits this incarnation admitted and has not
+  answered.
+- **H2**: a submit on an earlier handle moves no count and answers
+  `{error, down}`, or `{busy, pending}` if that incarnation died full.
+- **H3**: past the bound a submit answers `{busy, pending}`, and a restart
   answers every waiting caller `{error, down}`.
 
 | Planted defect | Caught by |
 |---|---|
 | a spanning submit served by the new incarnation | prop_pending_counts_what_is_owed (H2) |
-| a spanning submit's place given back on this incarnation's counter | prop_pending_counts_what_is_owed (H1) |
+| a spanning submit's place given back on the new counter | prop_pending_counts_what_is_owed (H1) |
 | a place not given back when the bound refuses | prop_pending_counts_what_is_owed (H1) |
-
-`prop_every_case_is_reached` is the reach claim: a spanning submit after a
-restart, one with callers waiting, one on a handle that died full, the
-bound, and a restart with callers waiting all occur.
 """.
 -include_lib("proper/include/proper.hrl").
 

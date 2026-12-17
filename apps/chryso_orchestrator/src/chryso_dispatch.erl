@@ -25,11 +25,10 @@ the core resolves by probing. Routes come from a reader process
 (`spawn_monitor`), one at a time, so a slow readiness source never stalls
 dispatch.
 
-**One handle.** `init` publishes one `persistent_term`, `handle/0`: the
-counters, the epoch and the bound of this incarnation. A caller reads it
-once per submit and its message carries the counters, so a submit that
-spans a restart is answered `{error, down}` and gives its place back where
-it took it, never on the new incarnation's counter.
+**One handle.** `handle/0` is one `persistent_term` per incarnation: its
+counters, epoch and bound. A submit carries its counters, so one that spans
+a restart answers `{error, down}` and gives its place back where it took it
+(`prop_dispatch_handle`).
 
 **Clock.** The core counts milliseconds from the handle's epoch (monotonic
 time has an arbitrary origin and may be negative), so a deadline is computed
