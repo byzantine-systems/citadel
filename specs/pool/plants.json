@@ -30,5 +30,13 @@
   "one_out": {
     "from": "      v.out == NoOut,\n",
     "to": ""
+  },
+  "one_request_per_id": {
+    "from": "{ ...ghost, crashes: ghost.crashes + 1, orphans: ghost.submitted }",
+    "to": "{ ...ghost, crashes: ghost.crashes + 1, orphans: ghost.submitted, submitted: Set() }"
+  },
+  "head_known": {
+    "from": "{ ...fresh_view(g), head: if (p.identity == g) p.req_head else 0 }",
+    "to": "fresh_view(g)"
   }
 }

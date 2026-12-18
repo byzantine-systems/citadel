@@ -7,6 +7,8 @@
  * runtime_pool_device.c. Wake-ups and port replies are messages the
  * environment may lose. The fleet and Root are environment actions only, a
  * fault, a restart at a new generation, a release and a stop after a drain.
+ * The dispatcher's incarnation may end once (crash_d): its ledger is lost,
+ * the pages are not, and the fleet routes the next one.
  *
  * | Spec              | C                                  | Erlang                                    |
  * |-------------------|------------------------------------|-------------------------------------------|
@@ -49,6 +51,7 @@ module pool {
   pure val RESERVE: int = 1
   pure val MAX_GEN: int = 3
   pure val MAX_FAULTS: int = 2
+  pure val MAX_CRASHES: int = 1
 
   // ---- types ----------------------------------------------------------------
 
@@ -150,6 +153,8 @@ module pool {
     drain_fenced: int,
     faults: int,
     drained: Set[(Slot, Gen)],
+    crashes: int,
+    orphans: Set[Id],
     log: List[{ node: Node, effect: Custom }],
   }
 
@@ -178,9 +183,13 @@ module pool {
     { reqs: Map(), slots: SLOTS.mapBy(_ => fresh_view(1)), answers: List(),
       stats: { fulls: 0, probes: 0 }, fenced: Set() }
 
+  /// A new incarnation's ledger, routed to nothing until the fleet says.
+  pure val REBORN_D: DState =
+    { ...EMPTY_D, slots: SLOTS.mapBy(_ => { ...fresh_view(0), routed: false }) }
+
   pure val EMPTY_GHOST: Ghost =
     { submitted: Set(), taken: Set(), completed: Set(), lost_wakes: 0,
-      done_after_lost: false, coalesced: 0, drained_ok: 0, drain_fenced: 0, faults: 0, drained: Set(), log: List() }
+      done_after_lost: false, coalesced: 0, drained_ok: 0, drain_fenced: 0, faults: 0, drained: Set(), crashes: 0, orphans: Set(), log: List() }
 
   pure val IMAGE: Image =
     { slots: SLOTS, ids: IDS, capacity: CAPACITY, reserve: RESERVE, max_gen: MAX_GEN }
@@ -365,7 +374,8 @@ module pool {
         | _ => acc
       })
       val w2 = view(d2, k)
-      with_view(d2, k, { ...w2, seen: p.comp_head, known_ack: p.req_ack,
+      val seen = if (p.comp_head > p.comp_ack) p.comp_head else w2.seen
+      with_view(d2, k, { ...w2, seen: seen, known_ack: p.req_ack,
                           full: w2.full and p.req_ack == w2.known_ack })
     }
   }
@@ -405,6 +415,11 @@ module pool {
     val d1 = finish(d, id, Unknown)
     { ...d1, fenced: d1.fenced.union(Set(id)) }
   }
+
+  /// A route comes with its journal's head, which is past zero when an
+  /// earlier incarnation published there.
+  pure def adopted(g: Gen, p: Page): SlotView =
+    { ...fresh_view(g), head: if (p.identity == g) p.req_head else 0 }
 
   /// The fewest pending, then the lowest slot, among routed slots not draining.
   pure def route(d: DState): int = {
@@ -555,12 +570,16 @@ module pool {
         if (c.g == view(d, c.k).gen) Set(as_d(ctx, settle(d, c.k, ctx.extensions.pages.get(c.k)), Set(done)))
         else Set(as_d(ctx, d, Set(done)))
       | Route(c) =>
-        if (c.g > view(d, c.k).gen) Set(as_d(ctx, with_view(fence(d, c.k), c.k, fresh_view(c.g)), Set(done)))
+        if (c.g > view(d, c.k).gen)
+          Set(as_d(ctx, with_view(fence(d, c.k), c.k, adopted(c.g, ctx.extensions.pages.get(c.k))), Set(done)))
         else Set(as_d(ctx, d, Set(done)))
       | Reply(r) => Set(on_reply(ctx, d, r))
       | Wake => Set()
     }
   }
+
+  /// The core makes a slot's ledger on first use, and reads no window before.
+  pure def touched(d: DState, k: Slot): bool = of_slot(d, k).size() > 0 or view(d, k).drain != NoDrain
 
   pure def retrying(d: DState): Set[Slot] = SLOTS.filter(k => match view(d, k).out {
     | RetryOut(_) => true
@@ -571,7 +590,7 @@ module pool {
   /// probes again every slot whose probe was lost.
   pure def on_drain_tick(ctx: LocalContext, d: DState): Transition = {
     val d1 = SLOTS.fold(d, (acc, k) =>
-      if (view(acc, k).routed) read_window(acc, k, ctx.extensions.pages.get(k)) else acc)
+      if (view(acc, k).routed and touched(acc, k)) read_window(acc, k, ctx.extensions.pages.get(k)) else acc)
     val again = retrying(d1)
     val d2 = again.fold(d1, (acc, k) => match view(acc, k).out {
       | RetryOut(kind) => with_view(acc, k, { ...view(acc, k), out: ProbeOut(kind) })
@@ -783,8 +802,35 @@ module pool {
     }
   }
 
+  /// The dispatcher's incarnation ends, its ledger and inbox with it. The
+  /// fleet asks again for a settle and routes the new one to every live
+  /// slot it has not released. An id is never issued twice.
+  action crash_d: bool = {
+    val old = dstate(env)
+    val box = env.messages.get(D)
+    val settles = box.filter(m => match m {
+      | SettleCmd(_) => true
+      | _ => false
+    })
+    val ready = SLOTS.filter(k => {
+      val g = live_gen(page(k).root)
+      and {
+        g >= 0,
+        not(box.contains(DrainCmd({ k: k, g: g }))),
+        not(view(old, k).gen == g and view(old, k).drain != NoDrain),
+      }
+    })
+    val routes = ready.map(k => Route({ k: k, g: live_gen(page(k).root) }))
+    all {
+      ghost.crashes < MAX_CRASHES,
+      choreo::s' = with_ghost({ ...with_d(env, REBORN_D), messages: env.messages.set(D, settles.union(routes)) },
+        { ...ghost, crashes: ghost.crashes + 1, orphans: ghost.submitted }),
+    }
+  }
+
   action step = any {
     choreo::step(listener, apply_custom),
+    crash_d,
     nondet id = IDS.oneOf()
     submit(id),
     nondet ev = Set(DrainTick, ScanTick).oneOf()
@@ -845,12 +891,28 @@ module pool {
     w.gen != page(k).identity or w.taken.foldl(true, (ok, e) => ok and e.seq <= page(k).req_ack)
   })
 
-  /// Work sits only in the journal of the slot and generation it was routed to.
+  /// Work sits only in the journal of the slot and generation it was routed
+  /// to, or was left there by an incarnation that ended.
   val routed_work: bool = SLOTS.forall(k =>
     page(k).req.foldl(true, (ok, e) => ok and match e.kind {
-      | Work(id) => d.reqs.has(id) and d.reqs.get(id).slot == k and d.reqs.get(id).gen == page(k).identity
+      | Work(id) =>
+        if (d.reqs.has(id)) d.reqs.get(id).slot == k and d.reqs.get(id).gen == page(k).identity
+        else ghost.orphans.contains(id)
       | DrainEntry => true
     }))
+
+  pure def work_ids(p: Page): List[Id] = p.req.foldl(List(), (a, e) => match e.kind {
+    | Work(id) => a.append(id)
+    | DrainEntry => a
+  })
+
+  /// An id names one request for good. No incarnation reuses an earlier
+  /// one's, so a journal never holds two entries under one id and a
+  /// completion is its own request's.
+  val one_request_per_id: bool = and {
+    d.reqs.keys().intersect(ghost.orphans).size() == 0,
+    SLOTS.forall(k => work_ids(page(k)).length() == work_ids(page(k)).foldl(Set(), (a, id) => a.setAdd(id)).size()),
+  }
 
   /// A drain is reported only once the worker has written its drained
   /// completion and nothing for the slot is still open.
@@ -872,6 +934,12 @@ module pool {
     }
   })
 
+  /// With no publish out, the ledger's head is the journal's.
+  val head_known: bool = SLOTS.forall(k => {
+    val v = view(d, k)
+    (v.routed and v.gen == page(k).identity and v.out == NoOut) implies v.head == page(k).req_head
+  })
+
   val safety: bool = and {
     one_answer,
     no_fabrication,
@@ -881,6 +949,8 @@ module pool {
     routed_work,
     drain_gate,
     one_out,
+    one_request_per_id,
+    head_known,
   }
 
   // ---- witnesses ------------------------------------------------------------
@@ -898,4 +968,11 @@ module pool {
   val wDrainDone: bool = ghost.drained_ok > 0
   val wDrainFenced: bool = ghost.drain_fenced > 0
   val wRestarted: bool = SLOTS.exists(k => page(k).identity > 1)
+  val wCrashed: bool = ghost.crashes > 0
+  /// The new incarnation serves a request to completion.
+  val wServedAfterCrash: bool = ghost.crashes > 0 and reached(Completed, d)
+  /// An ended incarnation's work is still in a journal the new one publishes to.
+  val wOrphanBesideWork: bool = SLOTS.exists(k =>
+    work_ids(page(k)).foldl(false, (f, id) => f or ghost.orphans.contains(id)) and
+    work_ids(page(k)).foldl(false, (f, id) => f or d.reqs.has(id)))
 }

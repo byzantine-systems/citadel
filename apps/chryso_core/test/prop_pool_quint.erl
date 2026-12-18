@@ -99,7 +99,7 @@ wanted() ->
         [{published, P} || P <- [ok, full, lost]] ++
         [{probe, P} || P <- [landed, not_landed, retry]] ++
         [{settled, A} || A <- [completed, unknown, moved]] ++
-        [drained, acked].
+        [drained, acked, crashed].
 
 %% --- replaying one trace ------------------------------------------------------
 
@@ -143,6 +143,19 @@ sys(State) -> maps:get(<<"choreo::s">>, State).
 %% What the dispatcher did in this step: the effects its transition logged,
 %% the inputs first, then its device calls, then any drain it reported.
 step(Pre, Post, At) ->
+    case crashes(Post) > crashes(Pre) of
+        true ->
+            %% A new incarnation: a new core, and ids that go on counting.
+            Core = chryso_dispatch_core:new(config(), 0),
+            {ok,
+                reach([crashed], At#{core := Core, out := [], answers := #{}, fed_routes := none})};
+        false ->
+            acted(Pre, Post, At)
+    end.
+
+crashes(Sys) -> maps:get(<<"crashes">>, ghost(Sys)).
+
+acted(Pre, Post, At) ->
     Mine = [E || #{<<"node">> := ?D, <<"effect">> := E} <- new_log(Pre, Post)],
     Inputs = [E || E <- Mine, not is_call(E)],
     Calls = [C || {variant, <<"Device">>, C} <- Mine],
@@ -382,7 +395,12 @@ routed(Sys) -> lists:sort([K || K := V <- slots(Sys), maps:get(<<"routed">>, V)]
 
 routes(Sys) ->
     [
-        #{slot => K, class => ?CLASS, generation => maps:get(<<"gen">>, view(Sys, K))}
+        #{
+            slot => K,
+            class => ?CLASS,
+            generation => maps:get(<<"gen">>, view(Sys, K)),
+            head => maps:get(<<"head">>, view(Sys, K))
+        }
      || K <- routed(Sys)
     ].
 
@@ -392,9 +410,14 @@ window(K, Page, At) ->
         <<"identity">> := G,
         <<"comp">> := Comp,
         <<"comp_head">> := Head,
+        <<"comp_ack">> := CompAck,
         <<"req_ack">> := Ack
     } = Page,
-    Entries = [{Seq, entry(Kind, K, G, At)} || #{<<"seq">> := Seq, <<"kind">> := Kind} <- Comp],
+    %% The device copies only what is past the dispatcher's own ack.
+    Entries = [
+        {Seq, entry(Kind, K, G, At)}
+     || #{<<"seq">> := Seq, <<"kind">> := Kind} <- Comp, Seq > CompAck
+    ],
     #{
         window => #{generation => G, head => Head, entries => Entries},
         request_ack => Ack,
@@ -464,8 +487,11 @@ counters(V) ->
     } = V,
     {H, S, C, F}.
 
-core_counters(K, #{slots := Slots}) ->
+%% A slot with no ledger yet starts where its route says.
+core_counters(K, #{slots := Slots, routes := Routes}) ->
     case Slots of
-        #{K := #{head := H, seen := S, cack := C, full := F}} -> {H, S, C, F =/= none};
-        #{} -> {0, 0, 0, false}
+        #{K := #{head := H, seen := S, cack := C, full := F}} ->
+            {H, S, C, F =/= none};
+        #{} ->
+            {lists:max([0 | [H || #{slot := S, head := H} <- Routes, S =:= K]]), 0, 0, false}
     end.
