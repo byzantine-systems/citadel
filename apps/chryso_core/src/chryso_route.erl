@@ -35,7 +35,14 @@ with no route gets `none`, never another class's slot.
 -type class() :: non_neg_integer().
 
 -doc "One deployed slot: its id, class and generation.".
--type route() :: #{slot := non_neg_integer(), class := class(), generation := pos_integer()}.
+%% `head` is the slot's request journal head when the route was read, past
+%% zero when an earlier dispatcher published there. Absent is zero.
+-type route() :: #{
+    slot := non_neg_integer(),
+    class := class(),
+    generation := pos_integer(),
+    head => non_neg_integer()
+}.
 
 -doc """
 The slot and generation for a request of `Class`, given each slot's pending

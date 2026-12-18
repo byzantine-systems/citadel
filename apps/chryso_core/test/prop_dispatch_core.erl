@@ -26,6 +26,7 @@ Every law is checked after every step:
 | never published after its deadline | the deadline check before publishing dropped | prop_dispatch_laws (deadline) |
 | replay | an effect computed from state outside the input (a counter in the process dictionary) | prop_dispatch_laws (replay) |
 | caller ids stay below the DRAIN ids | the id bound dropped from the submit | prop_a_caller_id_is_below_the_drain_ids |
+| a route carries its journal head | the head dropped when the ledger is made | prop_a_route_carries_its_journal_head |
 | G1 gate | the ledger fact left out of the gate | prop_dispatch_laws (g4) |
 | G1 gate | drained reported on the fence alone | prop_dispatch_laws (g1) |
 | G3 fence | work published after the DRAIN | prop_dispatch_laws (g3) |
@@ -51,7 +52,11 @@ each effect kind occurs across the generated histories.
 
 -export([prop_dispatch_laws/0, prop_every_answer_is_reached/0, prop_an_old_page_answers_nothing/0]).
 -export([prop_a_drain_spares_the_out_request/0, prop_a_completion_lands_its_publish/0]).
--export([prop_a_late_drain_changes_nothing/0, prop_a_caller_id_is_below_the_drain_ids/0]).
+-export([
+    prop_a_late_drain_changes_nothing/0,
+    prop_a_caller_id_is_below_the_drain_ids/0,
+    prop_a_route_carries_its_journal_head/0
+]).
 %% The simulated pool, for laws over dispatcher histories elsewhere
 %% (`prop_pool_metrics` M6): `run/2`'s world keeps every step's model,
 %% newest first, under `models`.
@@ -1096,6 +1101,44 @@ reduce(K) -> K.
 %% A DRAIN entry's id is `2^63 + (K bsl 40) + G`, so a submit under an id
 %% from 2^63 up is refused as a caller bug, and the last id below it is
 %% taken.
+%% A slot routed with head H starts there: a publish whose reply was lost is
+%% placed by a probe that reads H + 1, and withdrawn by one that reads H.
+prop_a_route_carries_its_journal_head() ->
+    ?FORALL(
+        {H, G, Landed},
+        {oneof([0, 1, range(0, 1000)]), range(1, 5), boolean()},
+        begin
+            Core = chryso_dispatch_core:new(
+                #{slot_max => 13, keep => 8, burst => 64, window => 1000}, 0
+            ),
+            Route = #{slot => 0, class => 0, generation => G, head => H},
+            Steps = [
+                {routes, [Route]},
+                {submit, 1, 0, #{workload => 1, payload => <<>>}, 1000, 0},
+                {published, 0, G, 1, lost},
+                {probed, 0, G, {ok, H + length([x || Landed])}}
+            ],
+            {Effects, M} = lists:foldl(
+                fun(Input, {Acc, M0}) ->
+                    {E, M1} = chryso_dispatch_core:step(Input, M0),
+                    {Acc ++ E, M1}
+                end,
+                {[], Core},
+                Steps
+            ),
+            #{slots := #{0 := #{head := Head, out := Out, ledger := Ledger}}} =
+                chryso_dispatch_core:view(M),
+            Publishes = length([x || {publish, 0, _, #{id := 1}} <- Effects]),
+            ?WHENFAIL(
+                io:format("head ~0p out ~0p ledger ~0p~neffects ~0p~n", [Head, Out, Ledger, Effects]),
+                case Landed of
+                    true -> Head =:= H + 1 andalso Out =:= none andalso Publishes =:= 1;
+                    false -> Head =:= H andalso Publishes =:= 2
+                end
+            )
+        end
+    ).
+
 prop_a_caller_id_is_below_the_drain_ids() ->
     ?FORALL(
         {Over, Under},

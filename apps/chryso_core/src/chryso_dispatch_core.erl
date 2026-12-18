@@ -464,7 +464,7 @@ ensure_slot(K, G, #{slots := Slots, config := #{slot_max := Max, keep := Keep}} 
         #{} ->
             S = #{
                 ledger => chryso_request:new(G, #{max_pending => Max, keep => Keep}),
-                head => 0,
+                head => route_head(K, G, M),
                 out => none,
                 acking => false,
                 full => none,
@@ -475,6 +475,13 @@ ensure_slot(K, G, #{slots := Slots, config := #{slot_max := Max, keep := Keep}} 
                 settle => none
             },
             M#{slots := Slots#{K => S}}
+    end.
+
+%% Where slot K's journal at G stood when its route was read.
+route_head(K, G, #{routes := Routes}) ->
+    case [H || #{slot := S, generation := G1, head := H} <- Routes, S =:= K, G1 =:= G] of
+        [H | _] -> H;
+        [] -> 0
     end.
 
 cancel(Id, Cause, #{requests := Reqs} = M) ->
@@ -568,7 +575,7 @@ fence_slot(K, G, Cause, Journal, #{slots := Slots0, requests := Reqs} = M) ->
             new_journal ->
                 S#{
                     ledger := L2,
-                    head := 0,
+                    head := route_head(K, G, M),
                     out := none,
                     acking := false,
                     full := none,
