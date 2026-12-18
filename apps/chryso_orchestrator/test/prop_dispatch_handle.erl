@@ -170,7 +170,16 @@ dispatcher() ->
         routes => fun() -> [#{slot => 1, class => 0, generation => 2}] end
     }),
     unlink(D),
-    ok = until(fun() -> lists:keymember(routes, 1, [I || {I, _} <- chryso_dispatch:decisions()]) end),
+    %% Routed once the slot's journal head is read.
+    ok = until(fun() ->
+        lists:any(
+            fun
+                ({{routes, [_ | _]}, _}) -> true;
+                (_) -> false
+            end,
+            chryso_dispatch:decisions()
+        )
+    end),
     D.
 
 kill(P) ->

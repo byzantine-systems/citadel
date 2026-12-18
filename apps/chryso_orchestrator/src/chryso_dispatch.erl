@@ -97,7 +97,10 @@ how often completions and routes are read, and where routes come from.
     core := chryso_dispatch_core:model(),
     counters := atomics:atomics_ref(),
     epoch := integer(),
-    next_id := pos_integer(),
+    %% Each routed journal's head as a hint read it, and the hints still out.
+    heads := #{{non_neg_integer(), pos_integer()} => non_neg_integer()},
+    syncing := #{{non_neg_integer(), pos_integer()} => []},
+    routed := [chryso_route:route()],
     callers := #{pos_integer() => gen_server:from()},
     requests := gen_server:request_id_collection(),
     timers := #{pos_integer() => reference()},
@@ -240,7 +243,9 @@ init(#{max_pending := Max, drain_ms := Drain, routes_ms := RoutesMs, routes := S
         core => Core,
         counters => Counters,
         epoch => Epoch,
-        next_id => 1,
+        heads => #{},
+        syncing => #{},
+        routed => [],
         callers => #{},
         requests => gen_server:reqids_new(),
         timers => #{},
@@ -262,11 +267,14 @@ init(#{max_pending := Max, drain_ms := Drain, routes_ms := RoutesMs, routes := S
 -spec handle_call(term(), gen_server:from(), data()) ->
     {reply, term(), data()} | {noreply, data()}.
 handle_call({submit, Counters, Class, Request, Deadline}, From, #{counters := Counters} = D) ->
-    #{next_id := Id, callers := C, submitted := Sub} = D,
+    #{callers := C, submitted := Sub} = D,
+    %% Never issued before on this node, so no earlier incarnation's entry in
+    %% a journal carries it.
+    Id = erlang:unique_integer([monotonic, positive]),
     Now = clock(D),
-    D1 = D#{next_id := Id + 1, callers := C#{Id => From}, submitted := Sub#{Id => {Class, Now}}},
+    D1 = D#{callers := C#{Id => From}, submitted := Sub#{Id => {Class, Now}}},
     {noreply, feed({submit, Id, Class, Request, Deadline, Now}, D1)};
-handle_call({submit, Theirs, _Class, _Request, _Deadline}, _From, D) when is_reference(Theirs) ->
+handle_call({submit, Theirs, _Class, _Request, _Deadline}, _From, D) ->
     %% Another incarnation's place and clock: given back where it was taken.
     atomics:sub(Theirs, ?PENDING, 1),
     atomics:add(Theirs, ?DOWN, 1),
@@ -324,7 +332,7 @@ handle_info(read_routes, #{routes_ms := Ms} = D) ->
     {noreply, D};
 handle_info({routes, Pid, Routes}, #{router := {Pid, Mon}} = D) ->
     demonitor(Mon, [flush]),
-    {noreply, feed({routes, Routes}, D#{router := none})};
+    {noreply, route(Routes, D#{router := none})};
 handle_info({'DOWN', Mon, process, Pid, _}, #{router := {Pid, Mon}} = D) ->
     %% The reader died without an answer: try again on the next tick.
     {noreply, D#{router := none}};
@@ -356,6 +364,18 @@ answered({published, K, G, Id}, Response, D) ->
     feed({published, K, G, Id, port_answer(Response)}, D);
 answered({probed, K, G}, Response, D) ->
     feed({probed, K, G, port_answer(Response)}, D);
+answered({head, K, G}, Response, #{heads := Heads, syncing := Syncing, routed := Routes} = D) ->
+    D1 = D#{syncing := maps:remove({K, G}, Syncing)},
+    case port_answer(Response) of
+        {Result, Head} when Result =:= ok orelse Result =:= idle, is_integer(Head) ->
+            route(Routes, D1#{heads := Heads#{{K, G} => Head}});
+        {refused, _} ->
+            %% No journal at G to publish to: nothing a head could change.
+            route(Routes, D1#{heads := Heads#{{K, G} => 0}});
+        _ ->
+            %% Lost: the next routes read asks again.
+            D1
+    end;
 answered({acked, K, G}, Response, D) ->
     feed({acked, K, G, port_answer(Response)}, D);
 answered({settle_read, K, G}, {reply, Windows}, D) when is_map(Windows) ->
@@ -366,6 +386,27 @@ answered({drained, _K, _G}, _Response, D) ->
     %% The fleet admitted or refused the notice; a lost one leaves the slot
     %% draining until its deadline fences it, which is the failure path.
     D.
+
+%% A route reaches the core with its journal's head, which a hint reads
+%% first: an earlier dispatcher may have published there.
+route(Routes, #{heads := Heads0} = D0) ->
+    Keys = [{K, G} || #{slot := K, generation := G} <- Routes],
+    D = lists:foldl(fun sync/2, D0#{heads := maps:with(Keys, Heads0), routed := Routes}, Keys),
+    #{heads := Heads} = D,
+    feed(
+        {routes, [
+            R#{head => map_get({K, G}, Heads)}
+         || #{slot := K, generation := G} = R <- Routes, is_map_key({K, G}, Heads)
+        ]},
+        D
+    ).
+
+sync(Key, #{heads := Heads, syncing := Syncing} = D) when
+    is_map_key(Key, Heads); is_map_key(Key, Syncing)
+->
+    D;
+sync({K, G} = Key, #{syncing := Syncing} = D) ->
+    send(chryso_pool_port:hint_request(K, G), {head, K, G}, D#{syncing := Syncing#{Key => []}}).
 
 %% A port that died answers every command as lost.
 port_answer({reply, Answer}) -> Answer;

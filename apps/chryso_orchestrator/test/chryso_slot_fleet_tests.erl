@@ -120,7 +120,7 @@ an_assigned_workload_becomes_ready_and_serves(_) ->
     }),
     unlink(D),
     ok = until(fun() -> chryso_slots:ready_routes([0, 0, 1]) =/= [] end),
-    timer:sleep(60),
+    ok = until(fun() -> routed(0) end),
     Echo = chryso_dispatch:submit(0, #{workload => 1, payload => <<"lifecycle">>}, 2000),
     Replay = chryso_slots:fleet_replay(),
     [
