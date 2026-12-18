@@ -24,20 +24,27 @@
  * with the C and Erlang laws, as do the page bytes, the seqlock, the timed
  * test budget, a failing clock and an unmapped page.
  *
- * | Law                      | Planted defect that it kills                  |
- * |--------------------------|-----------------------------------------------|
- * | budgetRespected          | `>` for `>=` in decideRestart                 |
- * | lifetimeCapped           | specBudget without the HARD_MAX cap           |
- * | goneAbsorbing            | ignoring a gone child makes it live           |
- * | driversNeverHeld         | every child planned as a slot                 |
- * | refusalHasNoEffect       | a stale restart still restarts                |
- * | alreadyDoneHasNoEffect   | a fence repeat restarts again                 |
- * | startStrictlyNewer       | START accepts an equal generation             |
- * | slotGenerationMonotone   | STOP resets the slot generation               |
- * | quarantineIffWindowFull  | quarantine one fault early                    |
- * | talliesCountCommands     | a frame rejection is not tallied              |
- * | tokensBounded            | refill does not cap at capacity               |
- * | seqEvenAndMonotone       | a slot command publishes one below its seq    |
+ * Each law is named here once. The Erlang column is the property that
+ * holds the same law on `chryso_core`, and the C suites replay the traces.
+ *
+ * | Law                       | Planted defect that it kills               | Erlang law                                     |
+ * |---------------------------|--------------------------------------------|------------------------------------------------|
+ * | budgetRespected           | `>` for `>=` in decideRestart              | prop_root_policy exactly_budget_restarts       |
+ * | lifetimeCapped            | specBudget without the HARD_MAX cap        | prop_root lifetime_within_hard_max             |
+ * | goneAbsorbing             | ignoring a gone child makes it live        | prop_root_policy absorption                    |
+ * | driversNeverHeld          | every child planned as a slot              | prop_root_quint (replay)                       |
+ * | refusalHasNoEffect        | a stale restart still restarts             | prop_root_command stale_has_no_effect          |
+ * | alreadyDoneHasNoEffect    | a fence repeat restarts again              | prop_root_command fenced_idempotence           |
+ * | startStrictlyNewer        | START accepts an equal generation          | prop_root_command one_generation_one_start     |
+ * | slotGenerationMonotone    | STOP resets the slot generation            | prop_root_quint (replay)                       |
+ * | quarantineIffWindowFull   | quarantine one fault early                 | prop_root_slot_window                          |
+ * | talliesCountCommands      | a frame rejection is not tallied           | prop_root_command tallies_add_up               |
+ * | tokensBounded             | refill does not cap at capacity            | prop_root_bucket bounded                       |
+ * | seqEvenAndMonotone        | a slot command publishes one below its seq | prop_root_quint (replay)                       |
+ * | slotFaultHolds            | a slot planned as a driver                 | prop_root_slot_window                          |
+ * | holdChargesLifetime       | a hold that charges nothing                | prop_root_slot_window                          |
+ * | stopNamesTheGeneration    | STOP at any generation                     | prop_root_command stop_names_the_incarnation   |
+ * | reclaimNamesTheQuarantine | RECLAIM at any generation                  | prop_root_command reclaim_names_the_quarantine |
  */
 module root {
   // ---------------------------------------------------------------------

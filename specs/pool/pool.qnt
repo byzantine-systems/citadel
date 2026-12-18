@@ -34,6 +34,21 @@
  * the entries it had taken would never be caught, since no walk puts enough
  * entries on one slot. The C replay holds exec_pump to that rule instead.
  *
+ * Each law is named here once, with the property that holds it in the code.
+ *
+ * | Law                | Erlang or C law                                     |
+ * |--------------------|-----------------------------------------------------|
+ * | one_answer         | prop_dispatch_core D3                               |
+ * | no_fabrication     | prop_dispatch_core D3                               |
+ * | settle_classes     | prop_dispatch_core F2                               |
+ * | credit             | prop_pool_port, suite_pool_device                   |
+ * | announce_first     | suite_exec acceptance                               |
+ * | routed_work        | prop_dispatch_core D2                               |
+ * | drain_gate         | prop_drain gate_is_the_meet, prop_dispatch_core G1  |
+ * | one_out            | prop_pool_quint (replay)                            |
+ * | one_request_per_id | prop_pool_restart I1                                |
+ * | head_known         | prop_dispatch_core a_route_carries_its_journal_head |
+ *
  * A walk faults at most twice, so most walks also reach completions and
  * drains. Each law kills its planted defect in plants.json. The spec is
  * checked by sampling only, since Apalache (quint verify) cannot inline
