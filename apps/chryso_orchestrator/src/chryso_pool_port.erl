@@ -43,7 +43,8 @@ controller, the fleet, the dispatcher and the sampler each paid a whole
 pool read per request, reads arrived faster than they were served under
 TCG, and a command waited behind an unbounded queue of them (S39).
 `read_request/1` answers one slot as `#{root, root_stamp, worker, seq,
-now}`; `completions_request/0` answers every slot's completion window with
+now}`, or `{refused, bad_request}` with no device read for a slot the layout
+does not have; `completions_request/0` answers every slot's completion window with
 its worker's `request_ack` and generation.
 
 The scan tick (`scan_ms`, 0 for none) recovers lost or coalesced
@@ -294,12 +295,20 @@ handle_event({call, From}, Read, _State, Data) when
     %% taken now, after each of them arrived: one device read per batch
     %% however many readers there are, so reads cannot queue without bound
     %% ahead of a command (S39).
-    Batch = [{From, Read} | waiting_reads()],
-    View = decode(Batch, observe(Data), Data),
-    Replies = [{reply, F, read_answer(R, View)} || {F, R} <- Batch],
-    case View of
-        #{slots := Slots} -> {keep_state, Data#{seen := live(Slots)}, Replies};
-        #{} -> {keep_state_and_data, Replies}
+    {Batch, Bad} = lists:partition(
+        fun({_, R}) -> known_read(R, Data) end, [{From, Read} | waiting_reads()]
+    ),
+    Refused = [{reply, F, {refused, bad_request}} || {F, _} <- Bad],
+    case Batch of
+        [] ->
+            {keep_state_and_data, Refused};
+        [_ | _] ->
+            View = decode(Batch, observe(Data), Data),
+            Replies = Refused ++ [{reply, F, read_answer(R, View)} || {F, R} <- Batch],
+            case View of
+                #{slots := Slots} -> {keep_state, Data#{seen := live(Slots)}, Replies};
+                #{} -> {keep_state_and_data, Replies}
+            end
     end;
 handle_event({call, From}, stats, _State, Data) ->
     {keep_state_and_data, [{reply, From, stats(Data)}]};
@@ -522,6 +531,13 @@ waiting_reads() ->
     after 0 ->
         []
     end.
+
+%% A slot read names a slot of the layout. Any other costs no device read.
+-spec known_read(term(), data()) -> boolean().
+known_read({read_slot, K}, #{layout := #{classes := Classes}}) ->
+    is_integer(K) andalso K >= 0 andalso K < length(Classes);
+known_read(Read, _Data) ->
+    Read =:= snapshot orelse Read =:= completions.
 
 %% One observation of the pool and Root's page: every read kind is a
 %% function of it, so a batch costs one device read of each.

@@ -19,6 +19,10 @@ internals:
   coalesced before.
 - P6 (committed): the port's committed set is the slots it committed since it
   last started; a killed port starts empty.
+- P7 (reads): a read of a slot the layout does not have is refused here as
+  `{refused, bad_request}`, costs no device read and leaves the port up,
+  while a read of a real slot beside it is answered, alone or in one batch
+  (the reads sent while the port is suspended, which costs one device read).
 
 `prop_publish_and_start_commute` is the arrival-order law (B6.12): on a fresh
 slot, publish then start gives the same completions, in the same order, as
@@ -34,6 +38,9 @@ wake mode, and judges the window against the requests themselves.
 | a commit ok not adding its slot | prop_port_keeps_its_promises (P6) |
 | the committed set kept across a port restart | prop_port_keeps_its_promises (P6) |
 | a slot dropped from the scan once a hint was answered | prop_publish_and_start_commute |
+| a slot read never checked against the layout (the port crashes) | prop_a_read_outside_the_layout_is_refused (P7) |
+| a refused read still read from the device | prop_a_read_outside_the_layout_is_refused (P7) |
+| the refusals dropped from a batch that also holds a real read | prop_a_read_outside_the_layout_is_refused (P7) |
 
 `prop_every_answer_is_reached` is the reachability claim behind those laws.
 """.
@@ -41,6 +48,7 @@ wake mode, and judges the window against the requests themselves.
 
 -export([prop_port_keeps_its_promises/0, prop_every_answer_is_reached/0]).
 -export([prop_publish_and_start_commute/0]).
+-export([prop_a_read_outside_the_layout_is_refused/0]).
 -export([initial_state/0, command/1, precondition/2, next_state/3, postcondition/3]).
 -export([commit/1, start/1, publish/2, ack/1, wake_mode/2, scan/0, read/0, kill_port/0]).
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
@@ -149,6 +157,108 @@ order(_, _) -> split.
 %% in all (the reach law caught this: no publish was ever ok or full).
 long_commands() ->
     proper_statem:more_commands(12, proper_statem:commands(?MODULE)).
+
+%% P7: one at a time each real read is its own batch and costs one pool
+%% read. Sent together they are one batch, which costs one if any is real.
+prop_a_read_outside_the_layout_is_refused() ->
+    ?FORALL(
+        {Mode, Reads},
+        reads(),
+        begin
+            Port = counting_setup(),
+            try
+                Before = pool_counting_device:reads(),
+                Answers = lists:zip(Reads, answers(Mode, Port, Reads)),
+                Real = length([R || R <- Reads, real(R)]),
+                Wrong = [{R, A} || {R, A} <- Answers, not answered(real(R), A)],
+                collect(
+                    {Mode, real, Real > 0, other, Real < length(Reads)},
+                    conjunction([
+                        {answers, equals([], Wrong)},
+                        {device_reads,
+                            equals(cost(Mode, Real), pool_counting_device:reads() - Before)},
+                        {port_up, equals(Port, whereis(chryso_pool_port))}
+                    ])
+                )
+            after
+                counting_teardown()
+            end
+        end
+    ).
+
+%% A batch always holds a real read and another, in either order.
+reads() ->
+    oneof([
+        {one_by_one, non_empty(list(slot_read()))},
+        ?LET(
+            {Front, Pair, Back},
+            {
+                list(slot_read()),
+                oneof([[real_read(), other_read()], [other_read(), real_read()]]),
+                list(slot_read())
+            },
+            {together, Front ++ Pair ++ Back}
+        )
+    ]).
+
+answers(one_by_one, _Port, Reads) ->
+    [ask(R) || R <- Reads];
+answers(together, Port, Reads) ->
+    ok = sys:suspend(Port),
+    Ids = [gen_statem:send_request(Port, R) || R <- Reads],
+    ok = sys:resume(Port),
+    [answer(gen_statem:receive_response(Id, ?TIMEOUT)) || Id <- Ids].
+
+cost(one_by_one, Real) -> Real;
+cost(together, _Real) -> 1.
+
+slot_read() ->
+    frequency([{2, real_read()}, {4, other_read()}]).
+
+real_read() ->
+    ?LET(K, elements(?SLOTS), {read_slot, K}).
+
+other_read() ->
+    frequency([
+        {3, ?LET(K, elements([-1, 3, 4, 16, 70000, 1 bsl 64]), {read_slot, K})},
+        {1, elements([{read_slot, first}, {read_slot, 0.0}, {read_slot, 0, 0}, {read_slot}])}
+    ]).
+
+real({read_slot, K}) -> lists:member(K, ?SLOTS) andalso is_integer(K);
+real(_) -> false.
+
+answered(true, {reply, #{root := _, worker := _}}) -> true;
+answered(false, {reply, {refused, bad_request}}) -> true;
+answered(_, _) -> false.
+
+%% A request that answers `down` when the port is gone or dies with it.
+ask(Request) ->
+    case whereis(chryso_pool_port) of
+        undefined ->
+            down;
+        Pid ->
+            answer(gen_statem:receive_response(gen_statem:send_request(Pid, Request), ?TIMEOUT))
+    end.
+
+answer({reply, Answer}) -> {reply, Answer};
+answer(timeout) -> down;
+answer({error, {_Reason, _Ref}}) -> down.
+
+counting_setup() ->
+    counting_teardown(),
+    ok = pool_counting_device:setup(),
+    {ok, _} = chryso_fake_pool:start(?LAYOUT),
+    {ok, Port} = chryso_pool_port:start_link(pool_counting_device, ?LAYOUT, #{scan_ms => 0}),
+    unlink(Port),
+    ok = until_open(),
+    Port.
+
+counting_teardown() ->
+    teardown(),
+    case ets:whereis(pool_counting_device) of
+        undefined -> ok;
+        _ -> pool_counting_device:teardown()
+    end.
 
 kind(commit, ok) -> commit_ok;
 kind(publish, {ok, _}) -> publish_ok;
