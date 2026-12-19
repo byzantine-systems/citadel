@@ -3,7 +3,8 @@
 Observe whether a function raises, without catching anything: the function
 runs in its own monitored process and the outcome is the `'DOWN'` reason,
 matched. For laws whose documented behaviour is a raise (a guard refusing a
-bad argument, `badarg` from a constructor).
+bad argument, `badarg` from a constructor) or an exit (a call to a server
+that is down or late). Laws in `prop_raises`.
 
 The emulator reports an uncaught error as a crash report, which reaches
 logger after the `'DOWN'` does; a law that raises on purpose in every case
@@ -19,8 +20,9 @@ exists, so it is harmless once the test process that owns it has gone.
 -define(CHILDREN, raises_children).
 -define(FILTER, raises_quiet).
 
-%% `{returned, Value}`, or `{raised, Reason}` with the exception's reason
-%% (`badarg`, `function_clause`, ...).
+%% `{returned, Value}`, `{raised, Reason}` with the exception's reason
+%% (`badarg`, `function_clause`, ...), or `{exited, Reason}` for an exit. An
+%% exit whose reason is a pair ending in a list reads as a raise.
 outcome(Fun) ->
     ok = quiet_children(),
     Self = self(),
@@ -36,9 +38,12 @@ outcome(Fun) ->
         {'DOWN', Ref, process, Pid, normal} ->
             receive
                 {?MODULE, Pid, Value} -> {returned, Value}
+            after 0 -> {exited, normal}
             end;
         {'DOWN', Ref, process, Pid, {Reason, Stack}} when is_list(Stack) ->
-            {raised, Reason}
+            {raised, Reason};
+        {'DOWN', Ref, process, Pid, Reason} ->
+            {exited, Reason}
     end.
 
 quiet_children() ->
