@@ -60,9 +60,8 @@ counts the event keeps bounded labels. A handler runs in this process, so
 -behaviour(gen_server).
 
 -export([start_link/1, handle/0, submit/3, submit/4, stats/0, decisions/0, replay/0]).
--export([deployed_routes/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
--export_type([config/0, handle/0]).
+-export_type([config/0, handle/0, stats/0]).
 
 -define(NAME, ?MODULE).
 %% A caller waits this long past its deadline for the dispatcher's answer.
@@ -189,8 +188,21 @@ call(Counters, Epoch, Class, Request, DeadlineMs) ->
             end
     end.
 
--doc "The caller-side counters and the core's tallies.".
--spec stats() -> map().
+-doc "The core's stats and the caller-side counters.".
+-type stats() :: #{
+    core := chryso_admit:tallies(),
+    per_slot := #{non_neg_integer() => non_neg_integer()},
+    in_flight := #{non_neg_integer() => non_neg_integer()},
+    answers := #{atom() => non_neg_integer()},
+    oldest_pending_ms := none | integer(),
+    offered := non_neg_integer(),
+    pending := non_neg_integer(),
+    pending_refused := non_neg_integer(),
+    down := non_neg_integer()
+}.
+
+-doc "The core's stats and the caller-side counters, read together.".
+-spec stats() -> stats().
 stats() ->
     gen_server:call(?NAME, stats, 5000).
 
@@ -203,28 +215,6 @@ decisions() ->
 -spec replay() -> ok | {diverged, non_neg_integer()}.
 replay() ->
     gen_server:call(?NAME, replay, 5000).
-
--doc """
-The routes `chryso_slots` reports: every slot whose `ready` condition is
-true, at the generation it was observed at, with its class from `Classes`
-(the pool layout's class per slot, slot 0 first).
-""".
--spec deployed_routes([chryso_route:class()]) -> [chryso_route:route()].
-deployed_routes(Classes) ->
-    lists:append([
-        case chryso_slots:describe(K) of
-            #{conditions := #{K := Conds}} ->
-                case chryso_cond:get(ready, Conds) of
-                    #{status := true, observed_generation := G} when is_integer(G), G > 0 ->
-                        [#{slot => K, class => Class, generation => G}];
-                    _ ->
-                        []
-                end;
-            _ ->
-                []
-        end
-     || {K, Class} <- lists:enumerate(0, Classes)
-    ]).
 
 %% --- gen_server ---------------------------------------------------------------
 

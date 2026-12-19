@@ -33,11 +33,9 @@ fires and its next read settles what happened.
 
 -export([
     start_link/1,
-    read/2,
     read_request/1,
     command_request/4,
     slot_command_request/6,
-    received/2,
     received_request/1,
     sync/1
 ]).
@@ -59,13 +57,10 @@ fires and its next read settles what happened.
 start_link(Device) ->
     gen_server:start_link({local, ?NAME}, ?MODULE, Device, []).
 
--doc "One read of Root's status, as knowledge of `Drivers`. Exits on timeout.".
--spec read(Drivers :: [non_neg_integer()], Timeout :: non_neg_integer()) ->
-    chryso_observe:knowledge().
-read(Drivers, Timeout) ->
-    gen_server:call(?NAME, {read, Drivers}, Timeout).
-
--doc "The server and request for one read of `Drivers`, for `gen_server:send_request/2`.".
+-doc """
+The server and request for one read of Root's status as knowledge of
+`Drivers`, for `gen_server:send_request/2`.
+""".
 -spec read_request(Drivers :: [non_neg_integer()]) -> {atom(), term()}.
 read_request(Drivers) ->
     {?NAME, {read, Drivers}}.
@@ -102,17 +97,9 @@ slot_command_request(Ref, Op, Child, Fence, Gen, At) when
     {?NAME, {slot_command, Ref, Op, Child, Fence, Gen, At}}.
 
 -doc """
-How many commands the port was handed by `From`. Called by `From` itself
-once its requests are answered, every command it sent is counted.
-""".
--spec received(From :: pid(), Timeout :: non_neg_integer()) -> non_neg_integer().
-received(From, Timeout) ->
-    gen_server:call(?NAME, {received, From}, Timeout).
-
--doc """
-The server and request for `received/2`, for `gen_server:send_request/2`.
-The port serves requests in order, so every command `Pid` sent before it is
-counted.
+The server and request for how many commands the port was handed by `Pid`,
+for `gen_server:send_request/2`. The port serves requests in order, so
+every command `Pid` sent before it is counted.
 """.
 -spec received_request(Pid :: pid()) -> {atom(), term()}.
 received_request(Pid) ->
