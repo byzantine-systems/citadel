@@ -94,7 +94,7 @@ stable copy), `invalid` (a stable copy the codec rejects), or its fields.
 -type view() :: #{root := root_row(), worker := worker(), want := want()}.
 
 -doc "A condition's value.".
--type truth() :: true | false | unknown.
+-type truth() :: chryso_truth:truth().
 
 -doc """
 Each condition with the generation it describes (0 with no want), and the
@@ -135,35 +135,46 @@ launched(_Row, 0) -> false;
 launched(#{slot_generation := G}, G) -> true;
 launched(_Row, _G) -> false.
 
+%% Each condition is judged only once the one before it is true, so
+%% initialized implies registered implies launched by construction.
 -spec registered(truth(), root_row()) -> truth().
-registered(true, #{state := live}) -> true;
-registered(true, _Row) -> false;
-registered(Launched, _Row) -> Launched.
+registered(Launched, Row) ->
+    chryso_truth:then(Launched, row_live(Row)).
 
-%% Only a registered slot can be initialized, so this one implies the other
-%% two by construction. A torn page under a registered slot is unknown.
+-spec row_live(root_row()) -> truth().
+row_live(unknown) -> unknown;
+row_live(#{state := live}) -> true;
+row_live(#{}) -> false.
+
 -spec initialized(truth(), worker(), want()) -> truth().
-initialized(true, torn, _Want) ->
+initialized(Registered, Worker, Want) ->
+    chryso_truth:then(Registered, page_ready(Worker, Want)).
+
+%% A torn page is unknown.
+-spec page_ready(worker(), want()) -> truth().
+page_ready(torn, _Want) ->
     unknown;
-initialized(
-    true,
+page_ready(
     #{generation := G, phase := ready, identity_crc := Crc},
     #{generation := G, identity_crc := Crc}
 ) ->
     true;
-initialized(true, _Worker, _Want) ->
-    false;
-initialized(Registered, _Worker, _Want) ->
-    Registered.
+page_ready(_Worker, _Want) ->
+    false.
 
 %% A failure is believed only for a generation Root may have started, so a
 %% failed slot is never one Root reports as not launched.
 -spec failed(truth(), worker(), non_neg_integer()) -> {truth(), fail_reason()}.
-failed(false, _Worker, _G) -> {false, none};
-failed(_Launched, _Worker, 0) -> {false, none};
-failed(_Launched, torn, _G) -> {unknown, none};
-failed(_Launched, #{generation := G, phase := failed, reason := Reason}, G) -> {true, Reason};
-failed(_Launched, _Worker, _G) -> {false, none}.
+failed(Launched, Worker, G) ->
+    case chryso_truth:possible(Launched) andalso G > 0 of
+        true -> page_failed(Worker, G);
+        false -> {false, none}
+    end.
+
+-spec page_failed(worker(), pos_integer()) -> {truth(), fail_reason()}.
+page_failed(torn, _G) -> {unknown, none};
+page_failed(#{generation := G, phase := failed, reason := Reason}, G) -> {true, Reason};
+page_failed(_Worker, _G) -> {false, none}.
 
 %% Root runs a newer incarnation than the one wanted: a stale want, as after a
 %% BEAM reset lost what it had committed.

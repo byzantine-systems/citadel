@@ -321,7 +321,7 @@ send(#{next_ref := Ref, now := Now, want := #{generation := G}} = M) ->
 -spec serving(model()) -> boolean().
 serving(M) ->
     {Truth, _} = maps:get(initialized, observed(M)),
-    Truth =:= true.
+    chryso_truth:certain(Truth).
 
 -spec observed(model()) -> chryso_slot_observe:conditions().
 observed(#{root := Root, page := Page, want := Want}) ->
@@ -388,11 +388,12 @@ live(#{window := W}) ->
 -spec ready(chryso_slot_observe:conditions(), model()) -> {ready, true | false | unknown, atom()}.
 ready(Obs, M) ->
     {_, Live, _} = live(M),
-    case {element(1, maps:get(initialized, Obs)), Live} of
-        {true, true} -> {ready, true, deployed};
-        {false, _} -> {ready, false, not_initialized};
-        {_, false} -> {ready, false, hung};
-        _ -> {ready, unknown, not_judged}
+    Initialized = element(1, maps:get(initialized, Obs)),
+    case chryso_truth:conj(Initialized, Live) of
+        true -> {ready, true, deployed};
+        false when Initialized =:= false -> {ready, false, not_initialized};
+        false -> {ready, false, hung};
+        unknown -> {ready, unknown, not_judged}
     end.
 
 -doc "The slot's conditions, and when to run next.".

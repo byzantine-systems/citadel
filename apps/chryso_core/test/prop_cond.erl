@@ -18,6 +18,7 @@ shares no incremental state with the module.
 | `changed` reported on every set | prop_changed_exactly_when_it_differs |
 | `unknown` counted healthy | prop_healthy_exactly_at_the_generation |
 | the generation not compared by `healthy` | prop_healthy_exactly_at_the_generation |
+| the empty list judged by the fold, which is `true` | prop_nothing_asked_is_not_healthy |
 | a pair with two next statuses | prop_the_table_is_deterministic |
 """.
 -include_lib("proper/include/proper.hrl").
@@ -31,6 +32,7 @@ shares no incremental state with the module.
     prop_types_commute/0,
     prop_changed_exactly_when_it_differs/0,
     prop_healthy_exactly_at_the_generation/0,
+    prop_nothing_asked_is_not_healthy/0,
     prop_every_set_follows_the_table/0,
     prop_the_table_is_deterministic/0,
     prop_every_transition_is_reached/0
@@ -189,6 +191,21 @@ prop_healthy_exactly_at_the_generation() ->
                 Types
             ),
             aggregate([Want], equal(Want, chryso_cond:healthy(Types, Gen, C)))
+        end
+    ).
+
+%% Asking for no type is never healthy, at any generation and after any
+%% history, although `chryso_truth:all([])` is `true`.
+prop_nothing_asked_is_not_healthy() ->
+    ?FORALL(
+        {Sets, Gen},
+        {history(), oneof([0, 1, 2, ?U64])},
+        begin
+            {C, _} = run(Sets),
+            conjunction([
+                {fold_is_true, equal(true, chryso_truth:all([]))},
+                {not_healthy, equal(false, chryso_cond:healthy([], Gen, C))}
+            ])
         end
     ).
 
