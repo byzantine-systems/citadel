@@ -31,7 +31,7 @@ exactly what the wave plans then; and `waves(A ++ B)` decides as
 -behaviour(chryso_reconciler).
 
 -export([init/1, observe/2, event/2, plan/1, report/1, phase/1, kind/1, transitions/0, admit/2]).
--export([wave/2, size/1, ready/1]).
+-export([wave/2, ready/1]).
 -export_type([waves/0]).
 
 -doc "The waves in order, and those due to plan.".
@@ -189,11 +189,6 @@ wave(I, #{waves := Ws}) ->
         #{I := {_Mod, M}} -> M;
         #{} -> none
     end.
-
--doc "How many waves.".
--spec size(Waves :: waves()) -> pos_integer().
-size(#{waves := Ws}) ->
-    map_size(Ws).
 
 -doc "Whether every wave is ready (`chryso_reconciler:ready/2`): a later wave's gate.".
 -spec ready(Waves :: waves()) -> boolean().

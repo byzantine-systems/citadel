@@ -26,7 +26,7 @@ Laws (`prop_admit`), each with the planted defect that breaks it:
   monotonic; this keeps the gate's rate whatever a caller passes
 """.
 
--export([new/3, offer/2, reject/2, tallies/1, tokens/1]).
+-export([new/3, offer/2, reject/2, tallies/1]).
 -export_type([gate/0, tallies/0, reason/0]).
 
 -doc "Why an offered request was not admitted, or was admitted and then refused.".
@@ -98,10 +98,6 @@ reject(Reason, #{tallies := #{admitted := A} = T} = G) when
 -doc "The tallies.".
 -spec tallies(gate()) -> tallies().
 tallies(#{tallies := T}) -> T.
-
--doc "Tokens held now, before any refill.".
--spec tokens(gate()) -> non_neg_integer().
-tokens(#{bucket := B}) -> chryso_root_bucket:tokens(B).
 
 bump(Keys, T) ->
     lists:foldl(fun(K, Acc) -> Acc#{K := maps:get(K, Acc) + 1} end, T, Keys).
