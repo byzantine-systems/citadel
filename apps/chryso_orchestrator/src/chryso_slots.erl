@@ -43,21 +43,26 @@ the pool degraded.
     hang_rounds := pos_integer(),
     grace_rounds := non_neg_integer(),
     resync_ms := pos_integer(),
-    %% The pool port's scan tick (chryso_pool_port), 0 or absent for none.
-    scan_ms => non_neg_integer(),
-    %% Overrides of the dispatcher's defaults (chryso_pool_sup).
-    dispatch => map(),
+    %% The pool port's scan tick (chryso_pool_port), 0 for none.
+    scan_ms := non_neg_integer(),
+    %% The dispatcher's admission, bound and read periods (chryso_dispatch).
+    dispatch := #{
+        burst := pos_integer(),
+        window := pos_integer(),
+        max_pending := pos_integer(),
+        drain_ms := pos_integer(),
+        routes_ms := pos_integer()
+    },
     %% The metrics sampler's period and ring (chryso_metrics).
-    metrics => #{period_ms => non_neg_integer(), ring => pos_integer()},
-    %% The slot lifecycle's disruption budgets (chryso_budget), default one
-    %% release at a time.
-    disruption => [map()],
+    metrics := #{period_ms := non_neg_integer(), ring := pos_integer()},
+    %% The slot lifecycle's disruption budgets (chryso_budget).
+    disruption := [chryso_budget:budget()],
     %% How long a release's drain may take before the slot is fenced.
-    drain_deadline_ms => pos_integer(),
+    drain_deadline_ms := pos_integer(),
     %% How long a faulted slot waits for the dispatcher's settle.
-    settle_deadline_ms => pos_integer(),
+    settle_deadline_ms := pos_integer(),
     %% Quarantines of one workload's slots before it is refused.
-    poison_budget => pos_integer() | infinity,
+    poison_budget := pos_integer() | infinity,
     start_deadline_ms := pos_integer(),
     backoff := chryso_backoff:config(),
     degraded_percent := 0..100
@@ -69,10 +74,10 @@ the pool degraded.
     start_deadline_ms := pos_integer(),
     backoff := chryso_backoff:config(),
     resync_ms := pos_integer(),
-    disruption => [map()],
-    drain_deadline_ms => pos_integer(),
-    settle_deadline_ms => pos_integer(),
-    poison_budget => pos_integer() | infinity,
+    disruption := [chryso_budget:budget()],
+    drain_deadline_ms := pos_integer(),
+    settle_deadline_ms := pos_integer(),
+    poison_budget := pos_integer() | infinity,
     atom() => term()
 }.
 
@@ -134,13 +139,13 @@ fleet_spec(#{layout := #{classes := Classes, child_base := Base}} = Config) ->
             classes => Classes,
             life => #{
                 start_deadline_ms => maps:get(start_deadline_ms, Config),
-                drain_deadline_ms => maps:get(drain_deadline_ms, Config, 30000),
-                settle_deadline_ms => maps:get(settle_deadline_ms, Config, 5000),
+                drain_deadline_ms => maps:get(drain_deadline_ms, Config),
+                settle_deadline_ms => maps:get(settle_deadline_ms, Config),
                 command_ms => ?COMMAND_MS,
                 backoff => maps:get(backoff, Config)
             },
-            budgets => maps:get(disruption, Config, [#{limit => {count, 1}, window => always}]),
-            poison_budget => maps:get(poison_budget, Config, 2)
+            budgets => maps:get(disruption, Config),
+            poison_budget => maps:get(poison_budget, Config)
         },
         adapter => chryso_slot_fleet_adapter,
         adapter_params => #{classes => Classes, child_base => Base},

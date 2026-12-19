@@ -25,9 +25,7 @@ other help, then serves an echo through `chryso_dispatch`, and a fault
 -define(LAYOUT, #{classes => [0, 0, 1], child_base => 6}).
 
 config() ->
-    #{
-        device => chryso_fake_pool,
-        layout => ?LAYOUT,
+    (pool_test_config:base({2, 1, 6}))#{
         start_deadline_ms => 2000,
         %% No dispatcher runs in most of these tests: a faulted slot goes on
         %% once the settle deadline passes.

@@ -56,27 +56,27 @@ so the tree itself never gives up here; `chryso_slots_tests` covers that.
     settle_ms => 0,
     floor => 0
 }).
--define(POOL, #{
-    device => chryso_fake_pool,
-    layout => ?LAYOUT,
-    round_ms => ?ROUND_MS,
-    round_deadline_ms => 30,
-    hang_rounds => ?HANG,
-    grace_rounds => 0,
-    resync_ms => 20,
-    start_deadline_ms => 500,
-    backoff => #{
-        first_ms => 10,
-        cap_ms => 40,
-        jitter => none,
-        clear_ms => 600000,
-        budget => ?BUDGET,
-        window_ms => 600000,
-        reset_on_success => false,
-        seed => 0
-    },
-    degraded_percent => 50
-}).
+-define(POOL,
+    maps:merge(pool_test_config:base({2, 1, 6}), #{
+        round_ms => ?ROUND_MS,
+        round_deadline_ms => 30,
+        hang_rounds => ?HANG,
+        grace_rounds => 0,
+        resync_ms => 20,
+        start_deadline_ms => 500,
+        backoff => #{
+            first_ms => 10,
+            cap_ms => 40,
+            jitter => none,
+            clear_ms => 600000,
+            budget => ?BUDGET,
+            window_ms => 600000,
+            reset_on_success => false,
+            seed => 0
+        },
+        degraded_percent => 50
+    })
+).
 
 prop_slots() ->
     ?FORALL(

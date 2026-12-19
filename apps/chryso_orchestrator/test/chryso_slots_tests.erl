@@ -27,27 +27,27 @@ and each kill restarts only what the supervision boundaries say.
     settle_ms => 0,
     floor => 0
 }).
--define(POOL, #{
-    device => chryso_fake_pool,
-    layout => ?LAYOUT,
-    round_ms => 40,
-    round_deadline_ms => 30,
-    hang_rounds => 2,
-    grace_rounds => 0,
-    resync_ms => 20,
-    start_deadline_ms => 500,
-    backoff => #{
-        first_ms => 10,
-        cap_ms => 40,
-        jitter => none,
-        clear_ms => 60000,
-        budget => 5,
-        window_ms => 60000,
-        reset_on_success => false,
-        seed => 0
-    },
-    degraded_percent => 50
-}).
+-define(POOL,
+    maps:merge(pool_test_config:base({2, 1, 6}), #{
+        round_ms => 40,
+        round_deadline_ms => 30,
+        hang_rounds => 2,
+        grace_rounds => 0,
+        resync_ms => 20,
+        start_deadline_ms => 500,
+        backoff => #{
+            first_ms => 10,
+            cap_ms => 40,
+            jitter => none,
+            clear_ms => 60000,
+            budget => 5,
+            window_ms => 60000,
+            reset_on_success => false,
+            seed => 0
+        },
+        degraded_percent => 50
+    })
+).
 
 slots_test_() ->
     {foreach, fun setup/0, fun cleanup/1, [

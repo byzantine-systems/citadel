@@ -25,6 +25,11 @@ until a round closes. A port crash restarts everything. Laws R1 to R3 in
 
 -export([start_link/1, init/1]).
 
+%% What a request journal holds after its work reserve (15 entries, reserve
+%% 2), and the settled requests each ledger remembers.
+-define(SLOT_MAX, 13).
+-define(KEEP, 64).
+
 -doc "Start the pool from a validated `Config`.".
 -spec start_link(Config :: chryso_slots:config()) -> supervisor:startlink_ret().
 start_link(Config) ->
@@ -39,7 +44,7 @@ init(#{device := Device, layout := Layout} = Config) ->
             id => chryso_pool_port,
             start =>
                 {chryso_pool_port, start_link, [
-                    Device, Layout, #{scan_ms => maps:get(scan_ms, Config, 0)}
+                    Device, Layout, #{scan_ms => maps:get(scan_ms, Config)}
                 ]},
             shutdown => 2000
         },
@@ -84,25 +89,28 @@ init(#{device := Device, layout := Layout} = Config) ->
     ],
     {ok, {Flags, Children}}.
 
-%% The dispatcher's config: the pool's own `dispatch` overrides on top of
-%% the defaults. 13 pending per slot is what the request journal holds
-%% after its work reserve (15 entries, reserve 2).
+%% The dispatcher's config: the pool's settings, the journal's bound and
+%% the routes' source.
 -spec dispatch(chryso_slots:config()) -> chryso_dispatch:config().
-dispatch(#{layout := #{classes := Classes}} = Config) ->
-    Defaults = #{
-        slot_max => 13,
-        keep => 64,
-        burst => 64,
-        window => 1000,
-        max_pending => 256,
-        drain_ms => 20,
-        routes_ms => 250,
+dispatch(#{layout := #{classes := Classes}, dispatch := Settings}) ->
+    #{
+        burst := Burst,
+        window := Window,
+        max_pending := Max,
+        drain_ms := Drain,
+        routes_ms := RoutesMs
+    } = Settings,
+    #{
+        slot_max => ?SLOT_MAX,
+        keep => ?KEEP,
+        burst => Burst,
+        window => Window,
+        max_pending => Max,
+        drain_ms => Drain,
+        routes_ms => RoutesMs,
         routes => fun() -> chryso_slots:ready_routes(Classes) end
-    },
-    maps:merge(Defaults, maps:get(dispatch, Config, #{})).
+    }.
 
 -spec metrics(chryso_slots:config()) -> chryso_metrics:config().
-metrics(#{layout := #{classes := Classes}} = Config) ->
-    maps:merge(
-        #{period_ms => 1000, ring => 256, classes => Classes}, maps:get(metrics, Config, #{})
-    ).
+metrics(#{layout := #{classes := Classes}, metrics := #{period_ms := Period, ring := Ring}}) ->
+    #{period_ms => Period, ring => Ring, classes => Classes}.

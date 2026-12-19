@@ -3,7 +3,17 @@
 Laws of `chryso_orchestrator_app:validate/1`: the defaults validate (with
 the pool off and on), a config with exactly one bad key fails naming that
 key, and with the pool on, rounds too short for the class period fail
-naming `round_ms` while rounds just long enough pass.
+naming `round_ms` while rounds just long enough pass, and a round deadline
+not below its round fails naming `round_deadline_ms`.
+
+The defaults live in one table. Two laws hold that over the pool's tree,
+which is each child's start arguments as `chryso_pool_sup:init/1` builds
+them plus slot 0's controller spec (the slot supervisor's own argument is
+the whole config, so it is left out).
+
+- every key reaches the tree: another valid value for any one key changes
+  it. `class_period_us` is the exception, since it decides only the round rule
+- no key is optional: the pool's config without any one key builds no tree
 
 | Planted defect | Caught by |
 |---|---|
@@ -13,6 +23,11 @@ naming `round_ms` while rounds just long enough pass.
 | the cross-key rule with `>=` for `>` | prop_rounds_outlast_the_class_period |
 | `validate/1` ignoring a key the defaults do not name (W28) | prop_unknown_key_refused |
 | `config/0` reading only the defaults' keys from the environment (W28) | unknown_env_key_fails_startup_validation |
+| a tick period of 1 ms accepted | prop_one_bad_key_is_named |
+| a round deadline equal to its round accepted | prop_a_round_outlasts_its_deadline |
+| the dispatcher's burst a constant in `chryso_pool_sup` | prop_every_key_reaches_the_tree |
+| the disruption budget a constant in `chryso_slots` | prop_every_key_reaches_the_tree |
+| a fallback for `poison_budget` left in `chryso_slots:fleet_spec/1` | prop_no_key_is_optional |
 """.
 -include_lib("proper/include/proper.hrl").
 
@@ -20,10 +35,16 @@ naming `round_ms` while rounds just long enough pass.
     prop_defaults_validate/0,
     prop_one_bad_key_is_named/0,
     prop_rounds_outlast_the_class_period/0,
-    prop_unknown_key_refused/0
+    prop_a_round_outlasts_its_deadline/0,
+    prop_unknown_key_refused/0,
+    prop_every_key_reaches_the_tree/0,
+    prop_no_key_is_optional/0
 ]).
 -include_lib("eunit/include/eunit.hrl").
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
+
+%% Enough draws that each of some thirty keys is all but surely one of them.
+-define(KEY_RUNS, 600).
 
 prop_defaults_validate() ->
     ?FORALL(
@@ -43,13 +64,17 @@ prop_defaults_validate() ->
 prop_rounds_outlast_the_class_period() ->
     ?FORALL(
         {Round, Hang, Delta},
-        {integer(1, 50), integer(2, 6), integer(-1, 1)},
+        {integer(10, 60), integer(2, 6), integer(-1, 1)},
         begin
             %% The period that puts Round * Hang * 1000 exactly at 2 * Period
             %% plus Delta * 2 microseconds.
             Period = (Round * Hang * 1000 - Delta * 2) div 2,
             Config = (chryso_orchestrator_app:config())#{
-                pool := on, round_ms := Round, hang_rounds := Hang, class_period_us := Period
+                pool := on,
+                round_ms := Round,
+                round_deadline_ms := 1,
+                hang_rounds := Hang,
+                class_period_us := Period
             },
             Want = Round * Hang * 1000 > 2 * Period,
             Got = chryso_orchestrator_app:validate(Config),
@@ -62,6 +87,91 @@ prop_rounds_outlast_the_class_period() ->
             )
         end
     ).
+
+%% With the pool on, a bump's deadline must end before its round does: one
+%% below the round passes, the round itself and one past it fail.
+prop_a_round_outlasts_its_deadline() ->
+    ?FORALL(
+        {Round, Delta},
+        {integer(10, 20000), integer(-1, 1)},
+        begin
+            Deadline = Round + Delta,
+            Config = (chryso_orchestrator_app:config())#{
+                pool := on, round_ms := Round, round_deadline_ms := Deadline
+            },
+            Got = chryso_orchestrator_app:validate(Config),
+            collect(
+                Delta,
+                case Deadline < Round of
+                    true -> element(1, Got) =:= ok;
+                    false -> Got =:= {error, {bad_config, round_deadline_ms, Deadline}}
+                end
+            )
+        end
+    ).
+
+%% Another valid value for one key changes what the tree is started with,
+%% so no key is read and then dropped for a constant.
+prop_every_key_reaches_the_tree() ->
+    numtests(
+        ?KEY_RUNS,
+        ?FORALL(
+            {Key, Other},
+            ?LET(K, elements(keys() -- [pool, class_period_us]), {K, elements(others(K))}),
+            begin
+                Base = (chryso_orchestrator_app:config())#{pool := on},
+                aggregate(
+                    [Key],
+                    ?WHENFAIL(
+                        io:format("~p => ~p left the tree as it was~n", [Key, Other]),
+                        maps:get(Key, Base) =/= Other andalso
+                            tree(Base) =/= tree(Base#{Key := Other})
+                    )
+                )
+            end
+        )
+    ).
+
+%% The pool's config without one key builds no tree: nothing falls back to
+%% a default kept outside the table.
+prop_no_key_is_optional() ->
+    {ok, #{pool := Pool}} = chryso_orchestrator_app:validate(
+        (chryso_orchestrator_app:config())#{pool := on}
+    ),
+    Paths =
+        [[K] || K <- maps:keys(Pool)] ++
+            [[dispatch, K] || K <- maps:keys(maps:get(dispatch, Pool))] ++
+            [[metrics, K] || K <- maps:keys(maps:get(metrics, Pool))],
+    numtests(
+        ?KEY_RUNS,
+        ?FORALL(
+            Path,
+            elements(Paths),
+            aggregate(
+                [Path],
+                ?WHENFAIL(
+                    io:format("the tree was built without ~p~n", [Path]),
+                    case raises:outcome(fun() -> pool_tree(without(Path, Pool)) end) of
+                        {raised, _} -> true;
+                        {returned, _} -> false
+                    end
+                )
+            )
+        )
+    ).
+
+without([K], Map) -> maps:remove(K, Map);
+without([K | Rest], Map) -> Map#{K := without(Rest, maps:get(K, Map))}.
+
+tree(Config) ->
+    {ok, #{device := Device, controller := Controller, pool := Pool}} =
+        chryso_orchestrator_app:validate(Config),
+    {Device, Controller, pool_tree(Pool)}.
+
+pool_tree(Pool) ->
+    {ok, {_Flags, Children}} = chryso_pool_sup:init(Pool),
+    Starts = [{Id, Start} || #{id := Id, start := Start} <- Children, Id =/= chryso_slot_sup],
+    {Starts, chryso_slots:slot_spec(Pool, 0)}.
 
 prop_one_bad_key_is_named() ->
     ?FORALL(
@@ -135,6 +245,12 @@ keys() ->
         pool_settle_deadline_ms,
         pool_poison_budget,
         pool_completions_ms,
+        pool_routes_ms,
+        pool_dispatch_burst,
+        pool_dispatch_window_ms,
+        pool_max_pending,
+        pool_disruption_count,
+        pool_disruption_percent,
         pool_metrics_ms,
         pool_metrics_ring,
         slot_backoff_ms,
@@ -155,7 +271,26 @@ bad(backoff_ms) ->
         {integer(2, 10), integer(1, 1)},
         elements([{A, B}, {0, 5}, 100, {1, 16#100000000}])
     );
-bad(K) when K =:= scan_ms; K =:= deadline_ms -> elements([0, -1, ten]);
+bad(deadline_ms) ->
+    elements([0, -1, ten]);
+%% A tick with no off value: nothing below 10 ms.
+bad(K) when
+    K =:= scan_ms;
+    K =:= round_ms;
+    K =:= pool_resync_ms;
+    K =:= pool_completions_ms
+->
+    elements([0, -1, 1, 9, ten]);
+bad(pool_routes_ms) ->
+    elements([0, 1, 9, 60001, often]);
+bad(K) when K =:= pool_dispatch_burst; K =:= pool_dispatch_window_ms ->
+    elements([0, -1, 16#100000000, many]);
+bad(pool_max_pending) ->
+    elements([0, -1, 65537, many]);
+bad(pool_disruption_count) ->
+    elements([-1, 16#10000000000000000, one]);
+bad(pool_disruption_percent) ->
+    elements([-1, 101, half]);
 bad(K) when K =:= settle_ms; K =:= floor -> elements([-1, half]);
 bad(pool) ->
     elements([off, true, "on"]);
@@ -184,14 +319,45 @@ bad(pool_metrics_ring) ->
 bad(degraded_percent) ->
     elements([-1, 101, half]);
 bad(K) when
-    K =:= round_ms;
     K =:= round_deadline_ms;
-    K =:= pool_resync_ms;
     K =:= start_deadline_ms;
     K =:= pool_drain_deadline_ms;
     K =:= pool_settle_deadline_ms;
-    K =:= pool_completions_ms;
     K =:= slot_window_ms;
     K =:= class_period_us
 ->
     elements([0, -1, ten]).
+
+%% Valid values other than the default, one per part of a compound key.
+others(device) -> [chryso_fake_root];
+others(drivers) -> [[0, 1], [3, 2, 1, 0]];
+others(scan_ms) -> [10, 300];
+others(deadline_ms) -> [1500];
+others(backoff_ms) -> [{200, 1600}, {100, 3200}];
+others(settle_ms) -> [0, 600];
+others(floor) -> [0, 2];
+others(pool_device) -> [chryso_fake_pool];
+others(pool_layout) -> [{11, 4, 6}, {12, 3, 6}, {12, 4, 5}];
+others(round_ms) -> [9000];
+others(round_deadline_ms) -> [400];
+others(hang_rounds) -> [4];
+others(grace_rounds) -> [0, 2];
+others(pool_resync_ms) -> [10, 900];
+others(pool_scan_ms) -> [0, 300];
+others(start_deadline_ms) -> [2500];
+others(pool_drain_deadline_ms) -> [31000];
+others(pool_settle_deadline_ms) -> [6000];
+others(pool_poison_budget) -> [3, infinity];
+others(pool_completions_ms) -> [10, 30];
+others(pool_routes_ms) -> [10, 300];
+others(pool_dispatch_burst) -> [1, 32];
+others(pool_dispatch_window_ms) -> [1, 2000];
+others(pool_max_pending) -> [1, 128];
+others(pool_disruption_count) -> [0, 2, infinity];
+others(pool_disruption_percent) -> [0, 50];
+others(pool_metrics_ms) -> [0, 2000];
+others(pool_metrics_ring) -> [1, 128];
+others(slot_backoff_ms) -> [{200, 5000}, {100, 6000}];
+others(slot_budget) -> [6, infinity];
+others(slot_window_ms) -> [50000];
+others(degraded_percent) -> [0, 30].

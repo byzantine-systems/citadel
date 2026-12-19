@@ -308,9 +308,8 @@ cleanup([Root, Pool]) ->
     ok = chryso_fake_pool:stop().
 
 config() ->
-    #{
-        device => chryso_fake_pool,
-        layout => ?LAYOUT,
+    #{dispatch := Dispatch} = Base = pool_test_config:base({2, 1, 6}),
+    Base#{
         start_deadline_ms => 2000,
         settle_deadline_ms => 300,
         resync_ms => 20,
@@ -320,7 +319,7 @@ config() ->
         hang_rounds => 3,
         grace_rounds => 0,
         degraded_percent => 50,
-        dispatch => #{routes_ms => 20, drain_ms => 10},
+        dispatch => Dispatch#{routes_ms := 20, drain_ms := 10},
         backoff => #{
             first_ms => 20,
             cap_ms => 200,
