@@ -58,6 +58,15 @@ Laws (`prop_pool_metrics`), each with the planted defect that breaks it:
 -export([samples/2, samples/3]).
 -export_type([inputs/0]).
 
+-doc "What the samples read of one slot's view. `chryso_slot_life:view()` is one.".
+-type slot_view() :: #{
+    phase := chryso_slot_life:phase(),
+    gen := non_neg_integer(),
+    started_at := non_neg_integer(),
+    ready_at := none | non_neg_integer(),
+    atom() => term()
+}.
+
 -doc """
 What one sampler read saw: each slot's class, slot 0 first, and the
 snapshot, fleet view and dispatcher stats, each `unreadable` when the read
@@ -66,8 +75,9 @@ failed.
 -type inputs() :: #{
     classes := [non_neg_integer()],
     snapshot := map() | unreadable,
-    fleet := #{non_neg_integer() => map()} | unreadable,
-    dispatch := map() | unreadable
+    fleet := #{non_neg_integer() => slot_view()} | unreadable,
+    %% The core's stats, with whatever the dispatcher's shell adds to them.
+    dispatch := #{core := chryso_admit:tallies(), atom() => term()} | unreadable
 }.
 
 %% The default window: two of the sampler's default 1000 ms periods, so a

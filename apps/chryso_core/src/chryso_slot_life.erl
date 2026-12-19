@@ -104,7 +104,7 @@ Laws (`prop_slot_life`), each with the planted defect that breaks it:
     new/3, step/2, absorb/2, plan/1, phase/1, owner/1, generation/1, out/1, wake/1, view/1, moves/1
 ]).
 -export([transitions/0]).
--export_type([life/0, input/0, effect/0, config/0, phase/0, fence/0, out/0]).
+-export_type([life/0, input/0, effect/0, config/0, phase/0, fence/0, out/0, view/0]).
 
 -doc "The phases this module can be in: `SlotPhase` but for `staging`.".
 -type phase() :: unassigned | starting | ready | draining | stopping | backoff | quarantined | gone.
@@ -285,8 +285,29 @@ wake(#{phase := draining, drain_at := At}) when is_integer(At) ->
 wake(_) ->
     none.
 
+-doc "What `view/1` shows of a slot.".
+-type view() :: #{
+    slot := non_neg_integer(),
+    phase := phase(),
+    owner := none | term(),
+    gen := non_neg_integer(),
+    crc := none | non_neg_integer(),
+    out := out(),
+    root := term(),
+    worker := term(),
+    retry_at := none | integer(),
+    started_at := non_neg_integer(),
+    drain_at := none | integer(),
+    notify := none | drain | abandon | settle,
+    settle_at := none | integer(),
+    reclaim := boolean(),
+    hung := boolean(),
+    ready_at := none | non_neg_integer(),
+    now := non_neg_integer()
+}.
+
 -doc "The one observation of a slot, for laws and status.".
--spec view(life()) -> map().
+-spec view(life()) -> view().
 view(L) ->
     maps:with(
         [

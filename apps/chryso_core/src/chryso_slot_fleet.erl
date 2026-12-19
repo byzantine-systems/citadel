@@ -61,8 +61,8 @@ Laws (`prop_slot_fleet`), each with the planted defect that breaks it:
 -behaviour(chryso_reconciler).
 
 -export([init/1, observe/2, event/2, plan/1, report/1, phase/1, kind/1, transitions/0, admit/2]).
--export([slots/1, life/2, owners/1, ready_routes/1, view/1]).
--export_type([model/0, params/0]).
+-export([slots/1, life/2, ready_routes/1, view/1]).
+-export_type([model/0, params/0, view/0]).
 
 -doc """
 The fleet's settings: each slot's class (slot 0 first), the per-slot
@@ -382,10 +382,8 @@ slots(#{slots := Slots}) -> Slots.
 -spec life(non_neg_integer(), model()) -> chryso_slot_life:life().
 life(K, #{slots := Slots}) -> maps:get(K, Slots).
 
--doc "Each placed workload and the slot it owns.".
--spec owners(model()) -> #{term() => non_neg_integer()}.
-owners(#{slots := Slots}) -> owners_of(Slots).
-
+%% Each placed workload and the slot it owns.
+-spec owners_of(#{non_neg_integer() => chryso_slot_life:life()}) -> #{term() => non_neg_integer()}.
 owners_of(Slots) ->
     maps:from_list([{W, K} || K := L <- Slots, W <- [chryso_slot_life:owner(L)], W =/= none]).
 
@@ -397,7 +395,10 @@ ready_routes(#{slots := Slots, classes := Classes}) ->
      || K := L <- Slots, chryso_slot_life:phase(L) =:= ready
     ]).
 
+-doc "Every slot's view, by slot.".
+-type view() :: #{non_neg_integer() => chryso_slot_life:view()}.
+
 -doc "The one observation: every slot's view.".
--spec view(model()) -> #{non_neg_integer() => map()}.
+-spec view(model()) -> view().
 view(#{slots := Slots}) ->
     #{K => chryso_slot_life:view(L) || K := L <- Slots}.

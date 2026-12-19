@@ -106,10 +106,19 @@ Laws (`prop_dispatch_core`), each with the planted defect that breaks it:
 """.
 
 -export([new/2, step/2, replay/2, view/1, pending/1, in_flight/1, stats/2]).
--export_type([model/0, input/0, effect/0, answer/0, config/0, request/0]).
+-export_type([model/0, input/0, effect/0, answer/0, config/0, request/0, stats/0]).
 
 %% DRAIN entries take their request ids from here up.
 -define(DRAIN_IDS, (1 bsl 63)).
+
+-doc "What `stats/2` reads from one model at one moment.".
+-type stats() :: #{
+    core := chryso_admit:tallies(),
+    per_slot := #{non_neg_integer() => non_neg_integer()},
+    in_flight := #{non_neg_integer() => non_neg_integer()},
+    answers := #{atom() => non_neg_integer()},
+    oldest_pending_ms := none | integer()
+}.
 
 -doc "The dispatcher's bounds and rate.".
 -type config() :: #{
@@ -164,12 +173,15 @@ Laws (`prop_dispatch_core`), each with the planted defect that breaks it:
 %% probing one the port lost (`retry` once a probe itself failed).
 -type out() ::
     none
-    | {publish, work | cancel, pos_integer()}
-    | {probe, work | cancel, pos_integer()}
-    | {retry, work | cancel, pos_integer()}
+    | {publish, entry_kind(), pos_integer()}
+    | {probe, entry_kind(), pos_integer()}
+    | {retry, entry_kind(), pos_integer()}
     %% Refused at this generation: nothing more is published until the
     %% routes move the slot.
-    | {held, work | cancel, pos_integer()}.
+    | {held, entry_kind(), pos_integer()}.
+
+%% What a journal entry carries: a request, a cancel, or the slot's DRAIN.
+-type entry_kind() :: work | cancel | drain.
 
 -type slot() :: #{
     ledger := chryso_request:ledger(),
@@ -318,7 +330,7 @@ taken (`in_flight`), every reply counted by its kind (`answers`), and the
 age of the oldest request still waiting (`oldest_pending_ms`, `none` with
 none waiting). One read of one model, so the counts agree with each other.
 """.
--spec stats(model(), Now :: integer()) -> map().
+-spec stats(model(), Now :: integer()) -> stats().
 stats(#{gate := Gate, requests := Reqs, answers := As} = M, Now) ->
     #{
         core => chryso_admit:tallies(Gate),
