@@ -96,8 +96,11 @@ snapshot() ->
 fleet_model() ->
     {ok, M} = chryso_slot_fleet:init(#{
         classes => ?CLASSES,
+        poison_budget => 2,
         life => #{
             start_deadline_ms => 400,
+            drain_deadline_ms => 30000,
+            settle_deadline_ms => 5000,
             command_ms => 30,
             backoff => #{
                 first_ms => 10,

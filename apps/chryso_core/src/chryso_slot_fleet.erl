@@ -72,8 +72,8 @@ lifecycle config and the disruption budgets.
     classes := [non_neg_integer()],
     life := chryso_slot_life:config(),
     budgets := [map()],
-    %% Quarantines of one workload's slots before it is refused (default 2).
-    poison_budget => pos_integer() | infinity
+    %% Quarantines of one workload's slots before it is refused.
+    poison_budget := pos_integer() | infinity
 }.
 
 -doc "The fleet.".
@@ -91,7 +91,7 @@ lifecycle config and the disruption budgets.
 
 -doc "Build the fleet from validated params.".
 -spec init(term()) -> {ok, model()} | {error, {bad_config, atom()}}.
-init(#{classes := Classes, life := Life, budgets := Budgets} = Params) when
+init(#{classes := Classes, life := Life, budgets := Budgets, poison_budget := Poison}) when
     is_list(Classes), Classes =/= []
 ->
     case chryso_budget:new(Budgets) of
@@ -107,7 +107,7 @@ init(#{classes := Classes, life := Life, budgets := Budgets} = Params) when
                 unreadable => true,
                 adopted => false,
                 poison => #{},
-                poison_budget => maps:get(poison_budget, Params, 2)
+                poison_budget => Poison
             }};
         {error, _} ->
             {error, {bad_config, budgets}}

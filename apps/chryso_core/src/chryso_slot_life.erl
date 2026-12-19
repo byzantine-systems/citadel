@@ -117,10 +117,10 @@ Laws (`prop_slot_life`), each with the planted defect that breaks it:
     start_deadline_ms := pos_integer(),
     command_ms := pos_integer(),
     backoff := chryso_backoff:config(),
-    %% How long a drain may take before the slot is fenced (default 30 s).
-    drain_deadline_ms => pos_integer(),
-    %% How long a faulted slot waits for the dispatcher's settle (default 5 s).
-    settle_deadline_ms => pos_integer()
+    %% How long a drain may take before the slot is fenced.
+    drain_deadline_ms := pos_integer(),
+    %% How long a faulted slot waits for the dispatcher's settle.
+    settle_deadline_ms := pos_integer()
 }.
 
 -doc "One input.".
@@ -183,8 +183,27 @@ Laws (`prop_slot_life`), each with the planted defect that breaks it:
 
 -doc "An unassigned slot `K` with `Config`.".
 -spec new(non_neg_integer(), config(), non_neg_integer()) -> life().
-new(K, #{start_deadline_ms := D, command_ms := C, backoff := BC} = Config, Now) when
-    is_integer(K), K >= 0, is_integer(D), D > 0, is_integer(C), C > 0
+new(
+    K,
+    #{
+        start_deadline_ms := D,
+        command_ms := C,
+        backoff := BC,
+        drain_deadline_ms := Drain,
+        settle_deadline_ms := Settle
+    } = Config,
+    Now
+) when
+    is_integer(K),
+    K >= 0,
+    is_integer(D),
+    D > 0,
+    is_integer(C),
+    C > 0,
+    is_integer(Drain),
+    Drain > 0,
+    is_integer(Settle),
+    Settle > 0
 ->
     %% The backoff paces retries only: quarantine is Root's (law R3).
     {ok, B} = chryso_backoff:new(BC#{budget => infinity}),
@@ -329,7 +348,7 @@ take({adopt, Workload}, #{phase := unassigned} = L) ->
     %% old incarnation is stopped before any commit (law R1).
     begin_start(move(assign, starting, L#{owner := Workload}));
 take(release, #{phase := ready, now := Now, config := C} = L) ->
-    D = maps:get(drain_deadline_ms, C, 30000),
+    D = maps:get(drain_deadline_ms, C),
     move(scale_down, draining, L#{drain_at := Now + D, notify := drain});
 take({drain_complete, G}, #{phase := draining, gen := G} = L) ->
     move(drain_complete, stopping, L#{drain_at := none});
@@ -521,7 +540,7 @@ back_off(Event, #{slot := K, now := Now, backoff := B, phase := From} = L0) ->
         case Event =:= fault andalso (From =:= ready orelse From =:= draining) of
             true ->
                 #{config := C} = L1,
-                D = maps:get(settle_deadline_ms, C, 5000),
+                D = maps:get(settle_deadline_ms, C),
                 L1#{notify := settle, settle_at := Now + D, drain_at := none};
             false ->
                 L1

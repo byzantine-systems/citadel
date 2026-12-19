@@ -52,8 +52,11 @@ without a command out, and waits exactly while one is out.
 params(Budget) ->
     #{
         classes => ?CLASSES,
+        poison_budget => 2,
         life => #{
             start_deadline_ms => 400,
+            drain_deadline_ms => 30000,
+            settle_deadline_ms => 5000,
             command_ms => 30,
             backoff => #{
                 first_ms => 10,
