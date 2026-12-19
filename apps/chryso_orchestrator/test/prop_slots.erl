@@ -186,10 +186,7 @@ postcondition(S, Call, Result) ->
 want({K, G}) ->
     ok = chryso_fake_pool:want(K, G, G * 7),
     until(fun() ->
-        case catch chryso_slots:want(K, G, G * 7) of
-            ok -> true;
-            _ -> false
-        end
+        returned(fun() -> chryso_slots:want(K, G, G * 7) end) =:= ok
     end).
 
 mode(K, Mode) ->
@@ -244,14 +241,21 @@ laws(#{hits := Hits}) ->
         ].
 
 replay(operator) ->
-    catch chryso_controller:replay(chryso_pool_operator, 1000);
+    returned(fun() -> chryso_controller:replay(chryso_pool_operator, 1000) end);
 replay(K) ->
-    catch chryso_controller:replay(chryso_slots:name(K), 1000).
+    returned(fun() -> chryso_controller:replay(chryso_slots:name(K), 1000) end).
 
 crashes(K) ->
-    case catch gen_server:call(chryso_slot_keeper, read, 1000) of
+    case returned(fun() -> gen_server:call(chryso_slot_keeper, read, 1000) end) of
         #{windows := W} -> length(maps:get(K, W, []));
         _ -> -1
+    end.
+
+%% A call's value, or how it ended when its server was down or late.
+returned(Call) ->
+    case raises:outcome(Call) of
+        {returned, Value} -> Value;
+        Ended -> Ended
     end.
 
 children() ->
@@ -305,8 +309,8 @@ converged(K, false, Mode, G) ->
     end.
 
 reason(K) ->
-    case catch chryso_controller:report(chryso_pool_operator, 1000) of
-        #{conditions := #{K := Conds}} ->
+    case chryso_controller:ask(chryso_pool_operator, report, 1000) of
+        {reply, #{conditions := #{K := Conds}}} ->
             case chryso_cond:get(controller, Conds) of
                 #{reason := R} -> R;
                 absent -> absent
