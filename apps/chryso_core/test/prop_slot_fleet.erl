@@ -255,17 +255,14 @@ prop_wake_is_the_earliest_deadline() ->
         end
     ).
 
-%% One batch picked at size 10: a resize does not reach into `traces/0`.
+%% One batch at size 10, resized at the lists since PropEr's first case is
+%% size 1. Drawn from the run's own seed, so a failure replays and shrinks.
 prop_wake_reaches_a_deadline_in_flight() ->
     proper:numtests(
         1,
         ?FORALL(
             Cases,
-            ?LET(
-                _Draw,
-                exactly(batch),
-                [element(2, proper_gen:pick({traces(), integer()}, 10)) || _ <- lists:seq(1, 60)]
-            ),
+            vector(60, {[resize(10, list(local(K))) || K <- [0, 1, 2]], integer(0, 1 bsl 30)}),
             begin
                 Seen = [
                     {Flight, Want =/= none}

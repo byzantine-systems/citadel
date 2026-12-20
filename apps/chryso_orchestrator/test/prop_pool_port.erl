@@ -80,9 +80,9 @@ prop_port_keeps_its_promises() ->
     ).
 
 %% Every answer the laws speak of occurs across a batch of runs. The batch is
-%% drawn at a fixed size: PropEr draws a property's first case at size 1,
-%% where no resize holds and every command list is a few commands long, and a
-%% reach claim is about the batch, not a case to shrink.
+%% picked at a fixed size: PropEr draws a property's first case at size 1,
+%% where no resize holds and every command list is a few commands long. Each
+%% pick takes its seed from the run, so the batch replays from the run's seed.
 prop_every_answer_is_reached() ->
     Want = [commit_ok, publish_ok, publish_full, ack_ok, scan_stats, read_window],
     %% One batch is the claim, whatever -n the runner passes.
@@ -92,9 +92,9 @@ reached(Want) ->
     ?FORALL(
         Runs,
         ?LET(
-            _Draw,
-            exactly(batch),
-            [element(2, proper_gen:pick(long_commands(), 20)) || _ <- lists:seq(1, 20)]
+            Seeds,
+            vector(20, {range(0, 1 bsl 30), range(0, 1 bsl 30), range(0, 1 bsl 30)}),
+            [element(2, proper_gen:pick(long_commands(), 20, Seed)) || Seed <- Seeds]
         ),
         begin
             Table = ets:new(?REACH, [named_table, public, bag]),
