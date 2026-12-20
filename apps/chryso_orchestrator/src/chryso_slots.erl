@@ -12,13 +12,14 @@ generation `G` when its `ready` condition is true at `G` (initialized at `G`
 and live). Everything that routes work to a slot asks this, never a phase.
 
 Calls time out after 5 seconds. A slot whose controller is down answers
-`unknown` to `status/0` and `describe/1`, and `false` to `deployed/2`.
+`unknown` to `status/0` and `describe/1`, and `false` to `deployed/2`. A
+slot index is below 63 (`slot()`), and any other raises.
 """.
 
 -export([start_slot/2, slot_spec/2, operator_spec/1, fleet_spec/1, name/1, slots/1]).
 -export([status/0, describe/1, want/3, revive/1, deployed/2]).
 -export([assign/2, release/1, reclaim/1, pardon/1, fleet/0, fleet_replay/0, ready_routes/1]).
--export_type([config/0, fleet_config/0]).
+-export_type([config/0, fleet_config/0, slot/0]).
 
 -define(OPERATOR, chryso_pool_operator).
 -define(FLEET, chryso_pool_fleet).
@@ -28,6 +29,11 @@ Calls time out after 5 seconds. A slot whose controller is down answers
 -define(TIMEOUT, 5000).
 -define(READ_DEADLINE_MS, 2000).
 -define(RING, 64).
+%% Root's child ids end below 63, so a slot index does too.
+-define(SLOT_LIMIT, 63).
+
+-doc "A slot index. Root's child ids end below 63, so no layout reaches it.".
+-type slot() :: 0..62.
 
 -doc """
 The pool's config: its device and layout, the liveness rounds (period, bump
@@ -82,12 +88,12 @@ the pool degraded.
 }.
 
 -doc "Slot `K`'s controller, for the slot supervisor.".
--spec start_slot(Config :: config(), K :: non_neg_integer()) -> gen_statem:start_ret().
+-spec start_slot(Config :: config(), K :: slot()) -> gen_statem:start_ret().
 start_slot(Config, K) ->
     chryso_controller:start_link(name(K), slot_spec(Config, K)).
 
 -doc "The engine spec of slot `K`'s controller. Its want is kept per slot.".
--spec slot_spec(Config :: config(), K :: non_neg_integer()) -> chryso_controller:spec().
+-spec slot_spec(Config :: config(), K :: slot()) -> chryso_controller:spec().
 slot_spec(Config, K) ->
     #{round_ms := Round, round_deadline_ms := D, resync_ms := Resync} = Config,
     #{
@@ -219,15 +225,15 @@ ready_routes(Classes) ->
     end.
 
 -doc """
-The registered name of slot `K`'s controller. Slots come from a validated
-layout, so the names are bounded by the pool's size.
+The registered name of slot `K`'s controller. Root's child ids end below
+63, so no layout reaches that index, and no other integer has a name.
 """.
--spec name(K :: non_neg_integer()) -> atom().
-name(K) when is_integer(K), K >= 0 ->
+-spec name(K :: slot()) -> atom().
+name(K) when is_integer(K), K >= 0, K < ?SLOT_LIMIT ->
     binary_to_atom(<<"chryso_slot_", (integer_to_binary(K))/binary>>).
 
 -doc "The pool's slots, slot 0 first.".
--spec slots(Config :: config()) -> [non_neg_integer()].
+-spec slots(Config :: config()) -> [slot()].
 slots(#{layout := #{classes := Classes}}) ->
     lists:seq(0, length(Classes) - 1).
 
@@ -243,7 +249,7 @@ status() ->
     #{slots => #{K => describe(K) || K <- lists:sort(Slots)}, operator => Operator}.
 
 -doc "Slot `K`'s report: its conditions and its wake, or `unknown`.".
--spec describe(K :: non_neg_integer()) -> map() | unknown.
+-spec describe(K :: slot()) -> map() | unknown.
 describe(K) ->
     report(name(K)).
 
@@ -251,7 +257,7 @@ describe(K) ->
 Want slot `K` to serve generation `G` with identity CRC `Crc`: the
 controller's reply, or its refusal (`stale`, `conflict`, `bad_intent`).
 """.
--spec want(K :: non_neg_integer(), G :: pos_integer(), Crc :: non_neg_integer()) ->
+-spec want(K :: slot(), G :: pos_integer(), Crc :: non_neg_integer()) ->
     ok | {error, atom()}.
 want(K, G, Crc) ->
     chryso_controller:intent(name(K), {want, #{generation => G, identity_crc => Crc}}, ?TIMEOUT).
@@ -262,7 +268,7 @@ revive(K) ->
     chryso_controller:intent(?OPERATOR, {revive, K}, ?TIMEOUT).
 
 -doc "Whether slot `K` is deployed at generation `G`.".
--spec deployed(K :: non_neg_integer(), G :: pos_integer()) -> boolean().
+-spec deployed(K :: slot(), G :: pos_integer()) -> boolean().
 deployed(K, G) ->
     case describe(K) of
         #{conditions := #{K := Conds}} ->

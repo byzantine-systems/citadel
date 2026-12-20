@@ -14,6 +14,8 @@ the whole config, so it is left out).
 - every key reaches the tree: another valid value for any one key changes
   it. `class_period_us` is the exception, since it decides only the round rule
 - no key is optional: the pool's config without any one key builds no tree
+- slot names: every slot of a valid layout has its own name, and an index
+  no layout reaches has none (`chryso_slots:name/1` raises)
 
 | Planted defect | Caught by |
 |---|---|
@@ -28,6 +30,8 @@ the whole config, so it is left out).
 | the dispatcher's burst a constant in `chryso_pool_sup` | prop_every_key_reaches_the_tree |
 | the disruption budget a constant in `chryso_slots` | prop_every_key_reaches_the_tree |
 | a fallback for `poison_budget` left in `chryso_slots:fleet_spec/1` | prop_no_key_is_optional |
+| `chryso_slots:name/1` naming any integer | prop_only_a_slot_has_a_name |
+| `chryso_slots:name/1` stopping one slot short of the id limit | prop_only_a_slot_has_a_name |
 """.
 -include_lib("proper/include/proper.hrl").
 
@@ -38,13 +42,46 @@ the whole config, so it is left out).
     prop_a_round_outlasts_its_deadline/0,
     prop_unknown_key_refused/0,
     prop_every_key_reaches_the_tree/0,
-    prop_no_key_is_optional/0
+    prop_no_key_is_optional/0,
+    prop_only_a_slot_has_a_name/0
 ]).
 -include_lib("eunit/include/eunit.hrl").
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
 
 %% Enough draws that each of some thirty keys is all but surely one of them.
 -define(KEY_RUNS, 600).
+
+prop_only_a_slot_has_a_name() ->
+    ?FORALL(
+        {Layout, Outside},
+        {layout(), oneof([neg_integer(), ?LET(N, non_neg_integer(), 63 + N), 1 bsl 64])},
+        begin
+            Config = (chryso_orchestrator_app:config())#{pool := on, pool_layout := Layout},
+            {ok, #{pool := Pool}} = chryso_orchestrator_app:validate(Config),
+            Slots = chryso_slots:slots(Pool),
+            Names = [chryso_slots:name(K) || K <- Slots],
+            Refused = raises:outcome(fun() -> chryso_slots:name(Outside) end),
+            collect(
+                {slots, (length(Slots) + 15) div 16 * 16},
+                conjunction([
+                    {one_each, equals(length(Slots), length(lists:usort(Names)))},
+                    {outside, equals({raised, function_clause}, Refused)}
+                ])
+            )
+        end
+    ).
+
+%% A valid layout, as often as not one that ends at the last child id.
+layout() ->
+    ?LET(
+        Base,
+        oneof([0, range(0, 62)]),
+        ?LET(
+            Slots,
+            oneof([63 - Base, range(1, 63 - Base)]),
+            ?LET(Small, range(0, Slots), {Small, Slots - Small, Base})
+        )
+    ).
 
 prop_defaults_validate() ->
     ?FORALL(
