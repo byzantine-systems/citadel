@@ -309,7 +309,10 @@
       # them, for pool.derive. Generated twice and compared.
       packages.slot-vectors = vectors {
         name = "slot";
-        modules = [ "chryso_slot_observe" ];
+        modules = [
+          "chryso_truth"
+          "chryso_slot_observe"
+        ];
         writer = "chryso_slot_vectors";
       };
 
