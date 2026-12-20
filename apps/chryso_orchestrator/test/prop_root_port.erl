@@ -4,7 +4,8 @@
 
 - A1: a sender's count is the commands it handed the port, whatever others
   sent between. An expired command counts.
-- A2: a dead sender has no count.
+- A2: a dead sender has no count. Every schedule kills a sender the port
+  was counting, by construction.
 
 | Planted defect | Caught by |
 |---|---|
@@ -31,13 +32,10 @@ prop_each_sender_is_counted() ->
         Schedule,
         schedule(),
         begin
-            {Pids, Sent} = perform(Schedule),
-            Held = #{S => held(Pid) || S := Pid <- Pids},
-            teardown(Pids),
-            Alive = maps:with(maps:keys(Pids), Sent),
+            {Sent, Held, _Dead} = run(Schedule),
             ?WHENFAIL(
-                io:format("schedule ~p~nsent ~p~nheld ~p~n", [Schedule, Alive, Held]),
-                aggregate([senders(Schedule)], Held =:= Alive)
+                io:format("schedule ~p~nsent ~p~nheld ~p~n", [Schedule, Sent, Held]),
+                aggregate([senders(Schedule)], Held =:= Sent)
             )
         end
     ).
@@ -45,15 +43,13 @@ prop_each_sender_is_counted() ->
 prop_a_dead_sender_is_forgotten() ->
     ?FORALL(
         Schedule,
-        ?SUCHTHAT(S, schedule(), [K || {kill, K} <- S] =/= []),
+        killing(),
         begin
-            {Pids, _Sent} = perform(Schedule, #{keep => true}),
-            Dead = [Pid || {kill, K} <- Schedule, #{K := {dead, Pid}} <- [Pids]],
-            Counts = [forgotten(Pid, 200) || Pid <- Dead],
-            teardown(Pids),
+            {_Sent, _Held, Dead} = run(Schedule),
             ?WHENFAIL(
-                io:format("schedule ~p~ncounts of the dead ~p~n", [Schedule, Counts]),
-                lists:all(fun(N) -> N =:= 0 end, Counts)
+                io:format("schedule ~p~n{sender, held at death, held after} ~p~n", [Schedule, Dead]),
+                lists:any(fun({_, Before, _}) -> Before > 0 end, Dead) andalso
+                    lists:all(fun({_, _, After}) -> After =:= 0 end, Dead)
             )
         end
     ).
@@ -74,6 +70,15 @@ schedule() ->
             {8, {oneof(?SENDERS), oneof([restart, restart_late, slot_late])}},
             {1, {kill, oneof(?SENDERS)}}
         ])
+    ).
+
+%% A sender is killed right after a command of its own, so the port holds
+%% a count for it when it dies.
+killing() ->
+    ?LET(
+        {Before, S, Kind, After},
+        {schedule(), oneof(?SENDERS), oneof([restart, restart_late, slot_late]), schedule()},
+        Before ++ [{S, Kind}, {kill, S}] ++ After
     ).
 
 senders(Schedule) ->
@@ -99,35 +104,47 @@ interleaved(Schedule) ->
 
 %% --- the run ------------------------------------------------------------------------
 
-perform(Schedule) ->
-    perform(Schedule, #{keep => false}).
-
-%% A killed sender is replaced under the same name. With `keep` its dead
-%% pid is returned as `{dead, Pid}`.
-perform(Schedule, #{keep := Keep}) ->
-    {ok, _} = chryso_fake_root:start(),
-    {ok, Port} = chryso_root_port:start_link(chryso_fake_root),
-    unlink(Port),
-    Pids0 = #{S => sender() || S <- ?SENDERS},
-    Sent0 = #{S => 0 || S <- ?SENDERS},
-    {Pids, Sent, Dead} = lists:foldl(fun step/2, {Pids0, Sent0, #{}}, Schedule),
-    case Keep of
-        true -> {maps:merge(Pids, #{K => {dead, P} || K := P <- Dead}), Sent};
-        false -> {Pids, Sent}
+%% `{Sent, Held, Dead}`: what each live sender handed the port, what the port
+%% holds for it, and for each killed sender its count at death and after.
+%% The port, the fake Root and every sender end with the run, a raise included.
+run(Schedule) ->
+    ok = reset(),
+    Anchor = spawn(fun() ->
+        receive
+            stop -> ok
+        end
+    end),
+    try
+        {ok, _} = chryso_fake_root:start(),
+        {ok, Port} = chryso_root_port:start_link(chryso_fake_root),
+        unlink(Port),
+        Pids0 = #{S => sender(Anchor) || S <- ?SENDERS},
+        Sent0 = #{S => 0 || S <- ?SENDERS},
+        {Pids, Sent, Killed} = lists:foldl(
+            fun(Step, Acc) -> step(Step, Anchor, Acc) end, {Pids0, Sent0, []}, Schedule
+        ),
+        Held = #{S => held(Pid) || S := Pid <- Pids},
+        Dead = [{S, Before, forgotten(Pid, 200)} || {S, Pid, Before} <- Killed],
+        {Sent, Held, Dead}
+    after
+        exit(Anchor, kill),
+        reset()
     end.
 
-step({kill, S}, {Pids, Sent, Dead}) ->
+%% A killed sender is replaced under the same name.
+step({kill, S}, Anchor, {Pids, Sent, Killed}) ->
     Pid = maps:get(S, Pids),
+    Before = held(Pid),
     stop(Pid),
-    {Pids#{S := sender()}, Sent#{S := 0}, Dead#{S => Pid}};
-step({S, Kind}, {Pids, Sent, Dead}) ->
+    {Pids#{S := sender(Anchor)}, Sent#{S := 0}, [{S, Pid, Before} | Killed]};
+step({S, Kind}, _Anchor, {Pids, Sent, Killed}) ->
     Pid = maps:get(S, Pids),
     Pid ! {send, self(), request(Kind)},
     receive
         {sent, Pid} -> ok
     after ?TIMEOUT -> error({sender_silent, S})
     end,
-    {Pids, Sent#{S := maps:get(S, Sent) + 1}, Dead}.
+    {Pids, Sent#{S := maps:get(S, Sent) + 1}, Killed}.
 
 %% One command each. The late ones never reach the device.
 request(restart) ->
@@ -144,8 +161,12 @@ request(slot_late) ->
         erlang:monotonic_time(millisecond) - 1
     ).
 
-sender() ->
-    spawn(fun loop/0).
+%% A sender ends when it is stopped or when its run's anchor does.
+sender(Anchor) ->
+    spawn(fun() ->
+        _ = erlang:monitor(process, Anchor),
+        loop()
+    end).
 
 loop() ->
     receive
@@ -154,6 +175,8 @@ loop() ->
             From ! {sent, self()},
             loop();
         stop ->
+            ok;
+        {'DOWN', _, process, _, _} ->
             ok
     end.
 
@@ -179,7 +202,10 @@ forgotten(Pid, Tries) ->
             N
     end.
 
-teardown(Pids) ->
-    _ = [stop(Pid) || _ := Pid <- Pids, is_pid(Pid)],
-    ok = gen_server:stop(chryso_root_port),
-    ok = chryso_fake_root:stop().
+%% Stops the port and the fake Root, whichever are up.
+reset() ->
+    _ = [
+        gen_server:stop(P)
+     || Name <- [chryso_root_port, chryso_fake_root], P <- [whereis(Name)], is_pid(P)
+    ],
+    ok.
