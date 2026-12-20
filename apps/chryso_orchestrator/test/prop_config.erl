@@ -4,7 +4,8 @@ Laws of `chryso_orchestrator_app:validate/1`: the defaults validate (with
 the pool off and on), a config with exactly one bad key fails naming that
 key, and with the pool on, rounds too short for the class period fail
 naming `round_ms` while rounds just long enough pass, and a round deadline
-not below its round fails naming `round_deadline_ms`.
+not below its round fails naming `round_deadline_ms`. A millisecond setting
+it accepts is one a timer takes, up to 2^32 - 1.
 
 The defaults live in one table. Two laws hold that over the pool's tree,
 which is each child's start arguments as `chryso_pool_sup:init/1` builds
@@ -32,6 +33,9 @@ the whole config, so it is left out).
 | a fallback for `poison_budget` left in `chryso_slots:fleet_spec/1` | prop_no_key_is_optional |
 | `chryso_slots:name/1` naming any integer | prop_only_a_slot_has_a_name |
 | `chryso_slots:name/1` stopping one slot short of the id limit | prop_only_a_slot_has_a_name |
+| a tick with no off value given no ceiling | prop_an_accepted_wait_can_be_armed |
+| a deadline given no ceiling | prop_an_accepted_wait_can_be_armed |
+| the ceiling one millisecond low | prop_an_accepted_wait_can_be_armed |
 """.
 -include_lib("proper/include/proper.hrl").
 
@@ -43,7 +47,8 @@ the whole config, so it is left out).
     prop_unknown_key_refused/0,
     prop_every_key_reaches_the_tree/0,
     prop_no_key_is_optional/0,
-    prop_only_a_slot_has_a_name/0
+    prop_only_a_slot_has_a_name/0,
+    prop_an_accepted_wait_can_be_armed/0
 ]).
 -include_lib("eunit/include/eunit.hrl").
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
@@ -223,6 +228,66 @@ prop_one_bad_key_is_named() ->
         end
     ).
 
+%% W47: a wait the config accepts is one `erlang:start_timer/3` takes, and
+%% the largest, 2^32 - 1 ms, is accepted wherever no smaller cap applies.
+prop_an_accepted_wait_can_be_armed() ->
+    numtests(?KEY_RUNS, an_accepted_wait_can_be_armed()).
+
+an_accepted_wait_can_be_armed() ->
+    ?FORALL(
+        {Key, Ms},
+        {elements(waits()), wait()},
+        begin
+            Config = (chryso_orchestrator_app:config())#{Key := Ms},
+            Accepted = element(1, chryso_orchestrator_app:validate(Config)) =:= ok,
+            Largest = Ms =:= 16#FFFFFFFF andalso lists:member(Key, uncapped()),
+            ?WHENFAIL(
+                io:format("~p = ~p accepted ~p armable ~p~n", [Key, Ms, Accepted, armable(Ms)]),
+                aggregate(
+                    [{accepted, Accepted}],
+                    (not Accepted orelse armable(Ms)) andalso (not Largest orelse Accepted)
+                )
+            )
+        end
+    ).
+
+armable(Ms) ->
+    Armed = raises:outcome(fun() -> erlang:cancel_timer(erlang:start_timer(Ms, self(), wait)) end),
+    element(1, Armed) =:= returned.
+
+%% Mostly past what a timer takes, and around each power of two below it.
+wait() ->
+    frequency([
+        {1, integer(10, 60000)},
+        {1, 16#FFFFFFFF},
+        {1, 16#100000000},
+        {1, ?LET({N, D}, {integer(31, 43), integer(-2, 2)}, (1 bsl N) + D)},
+        {3, ?LET({N, D}, {integer(44, 70), integer(-2, 2)}, (1 bsl N) + D)}
+    ]).
+
+%% Keys whose only ceiling is the timer's.
+uncapped() ->
+    waits() -- [round_deadline_ms, pool_scan_ms, pool_routes_ms, pool_metrics_ms].
+
+waits() ->
+    [
+        scan_ms,
+        deadline_ms,
+        settle_ms,
+        round_ms,
+        round_deadline_ms,
+        start_deadline_ms,
+        slot_window_ms,
+        pool_resync_ms,
+        pool_scan_ms,
+        pool_completions_ms,
+        pool_routes_ms,
+        pool_metrics_ms,
+        pool_dispatch_window_ms,
+        pool_drain_deadline_ms,
+        pool_settle_deadline_ms
+    ].
+
 %% W28: a key the defaults do not name is refused before any value is
 %% checked, even beside a bad value, so a misspelled key never boots on its
 %% default. The unknown keys are a fixed list of plausible typos: a law must
@@ -309,15 +374,15 @@ bad(backoff_ms) ->
         elements([{A, B}, {0, 5}, 100, {1, 16#100000000}])
     );
 bad(deadline_ms) ->
-    elements([0, -1, ten]);
-%% A tick with no off value: nothing below 10 ms.
+    elements([0, -1, 16#100000000, ten]);
+%% A tick with no off value: nothing below 10 ms or past 2^32 - 1.
 bad(K) when
     K =:= scan_ms;
     K =:= round_ms;
     K =:= pool_resync_ms;
     K =:= pool_completions_ms
 ->
-    elements([0, -1, 1, 9, ten]);
+    elements([0, -1, 1, 9, 16#100000000, ten]);
 bad(pool_routes_ms) ->
     elements([0, 1, 9, 60001, often]);
 bad(K) when K =:= pool_dispatch_burst; K =:= pool_dispatch_window_ms ->
@@ -328,7 +393,10 @@ bad(pool_disruption_count) ->
     elements([-1, 16#10000000000000000, one]);
 bad(pool_disruption_percent) ->
     elements([-1, 101, half]);
-bad(K) when K =:= settle_ms; K =:= floor -> elements([-1, half]);
+bad(settle_ms) ->
+    elements([-1, 16#100000000, half]);
+bad(floor) ->
+    elements([-1, half]);
 bad(pool) ->
     elements([off, true, "on"]);
 bad(pool_device) ->
@@ -360,9 +428,10 @@ bad(K) when
     K =:= start_deadline_ms;
     K =:= pool_drain_deadline_ms;
     K =:= pool_settle_deadline_ms;
-    K =:= slot_window_ms;
-    K =:= class_period_us
+    K =:= slot_window_ms
 ->
+    elements([0, -1, 16#100000000, ten]);
+bad(class_period_us) ->
     elements([0, -1, ten]).
 
 %% Valid values other than the default, one per part of a compound key.

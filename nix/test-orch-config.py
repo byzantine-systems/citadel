@@ -56,8 +56,10 @@ U32 = 2**32 - 1
 POS = st.integers(1, 2**40)
 NON_NEG = st.integers(0, 2**40)
 TICK = st.just(0) | st.integers(10, 60_000)
+# A wait a timer takes: at most 2**32 - 1 ms, the top drawn on purpose.
+MS = st.integers(1, U32) | st.just(U32)
 # A tick with no off value: no faster than 10 ms.
-PERIOD = st.integers(10, 2**40)
+PERIOD = st.integers(10, U32) | st.just(U32)
 BUDGET = st.just("infinity") | POS
 # The defaults the cross-key rules read when a document leaves a key out.
 DEFAULT_ROUND_MS, DEFAULT_HANG_ROUNDS, DEFAULT_CLASS_PERIOD_US = 10000, 3, 4000
@@ -79,18 +81,18 @@ SIMPLE: dict[str, st.SearchStrategy[Any]] = {
     "device": st.just("chryso_root_files"),
     "drivers": st.lists(st.integers(0, 62), min_size=1, unique=True),
     "scan_ms": PERIOD,
-    "deadline_ms": POS,
+    "deadline_ms": MS,
     "backoff_ms": ordered_pair(),
-    "settle_ms": NON_NEG,
+    "settle_ms": st.integers(0, U32),
     "floor": NON_NEG,
     "pool_device": st.just("chryso_pool_files"),
     "pool_layout": pool_layout(),
     "grace_rounds": NON_NEG,
     "pool_resync_ms": PERIOD,
     "pool_scan_ms": TICK,
-    "start_deadline_ms": POS,
-    "pool_drain_deadline_ms": POS,
-    "pool_settle_deadline_ms": POS,
+    "start_deadline_ms": MS,
+    "pool_drain_deadline_ms": MS,
+    "pool_settle_deadline_ms": MS,
     "pool_poison_budget": BUDGET,
     "pool_disruption_count": st.just("infinity") | NON_NEG,
     "pool_disruption_percent": st.integers(0, 100),
@@ -103,7 +105,7 @@ SIMPLE: dict[str, st.SearchStrategy[Any]] = {
     "pool_metrics_ring": st.integers(1, 65_536),
     "slot_backoff_ms": ordered_pair(),
     "slot_budget": BUDGET,
-    "slot_window_ms": POS,
+    "slot_window_ms": MS,
     "degraded_percent": st.integers(0, 100),
 }
 ROUNDS = ("pool", "round_ms", "round_deadline_ms", "hang_rounds", "class_period_us")
@@ -113,10 +115,15 @@ SCHEMA = frozenset(SIMPLE) | frozenset(ROUNDS)
 BAD: dict[str, list[Any]] = {
     "device": ["chryso_no_such_device", 1],
     "drivers": [[], [1, 1], [-1], [1.5], "0"],
-    "scan_ms": [0, -1, 9, 2.5, "ten"],
-    "round_ms": [0, 9],
-    "pool_resync_ms": [0, 9],
-    "pool_completions_ms": [1, 9],
+    "scan_ms": [0, -1, 9, U32 + 1, 2.5, "ten"],
+    "deadline_ms": [0, U32 + 1],
+    "round_ms": [0, 9, U32 + 1],
+    "pool_resync_ms": [0, 9, U32 + 1],
+    "pool_completions_ms": [1, 9, U32 + 1],
+    "start_deadline_ms": [0, U32 + 1],
+    "pool_drain_deadline_ms": [0, U32 + 1],
+    "pool_settle_deadline_ms": [0, U32 + 1],
+    "slot_window_ms": [0, U32 + 1],
     "pool_routes_ms": [0, 9, 60_001],
     "pool_dispatch_burst": [0, U32 + 1],
     "pool_dispatch_window_ms": [0, U32 + 1],
@@ -124,7 +131,7 @@ BAD: dict[str, list[Any]] = {
     "pool_disruption_count": [-1, "many"],
     "pool_disruption_percent": [-1, 101],
     "backoff_ms": [[5, 4], [0, 5], [1, U32 + 1], [1], 100],
-    "settle_ms": [-1, 0.5],
+    "settle_ms": [-1, U32 + 1, 0.5],
     "pool": ["off", True, 1],
     "pool_layout": [[0, 0, 6], [12, 4, 48], [12, 4], [-1, 4, 6]],
     "hang_rounds": [1, 0, 2.0],
@@ -167,7 +174,7 @@ def accepted_document(draw: st.DrawFn) -> Doc:
         if needed or draw(st.booleans()):
             doc["round_deadline_ms"] = draw(st.integers(1, round_ms - 1))
     elif draw(st.booleans()):
-        doc["round_deadline_ms"] = draw(POS)
+        doc["round_deadline_ms"] = draw(MS)
     return doc
 
 
@@ -255,6 +262,9 @@ SETTINGS = settings(max_examples=40, deadline=None, database=None, derandomize=T
 @example({"pool_scan_ms": 10}).via("the scan tick's smallest period")
 @example({"pool_scan_ms": 60_000}).via("the scan tick's largest period")
 @example({"pool_completions_ms": 10}).via("the smallest period of a tick with no off")
+@example({"pool_completions_ms": U32, "deadline_ms": U32}).via(
+    "the largest wait a timer takes"
+)
 @example(
     {
         "pool": "on",
@@ -287,6 +297,12 @@ def test_accepted(doc: Doc) -> None:
 )
 @example(({"pool_completions_ms": 9}, "pool_completions_ms")).via(
     "one below the smallest period of a tick with no off"
+)
+@example(({"pool_completions_ms": U32 + 1}, "pool_completions_ms")).via(
+    "one past the largest wait a timer takes, W47"
+)
+@example(({"deadline_ms": 2**44}, "deadline_ms")).via(
+    "a deadline erlang:send_after refuses, W47"
 )
 @example(
     ({"pool": "on", "round_ms": 1000, "round_deadline_ms": 1000}, "round_deadline_ms")

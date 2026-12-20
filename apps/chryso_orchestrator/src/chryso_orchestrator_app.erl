@@ -11,7 +11,8 @@ The pool starts only with `pool = on`. Its keys are validated either way, so
 a typo is caught before the pool is switched on. `pool_layout` is
 `{Small, Large, ChildBase}`: the counts of each class and Root's child id of
 slot 0 (`interfaces/system_abi.zig`). A tick period is at least 10 ms, or 0
-where the tick can be off. Two rules span keys, with the pool on:
+where the tick can be off, and no millisecond setting passes 2^32 - 1, which
+a timer takes. Two rules span keys, with the pool on:
 
 - `round_ms * hang_rounds` exceeds twice the largest class period
   (`class_period_us`), so a worker waiting for its next period is never
@@ -81,6 +82,8 @@ decoded by `chryso_orch_config` and checked here at build time
 -define(DRIVER_KEYS, [device, drivers, scan_ms, deadline_ms, backoff_ms, settle_ms, floor]).
 %% The fastest a periodic read may run.
 -define(TICK_FLOOR_MS, 10).
+%% The largest wait: a timer takes it, and it is chryso_backoff's cap.
+-define(MS_LIMIT, 16#FFFFFFFF).
 %% Root's child ids end below 63 (Microkit's channel and child id limit).
 -define(CHILD_LIMIT, 63).
 
@@ -235,16 +238,16 @@ valid(drivers, [_ | _] = V) ->
     lists:all(fun(D) -> ?IS_NON_NEG(D) end, V) andalso length(V) =:= length(lists:usort(V));
 %% The largest wait is a chryso_backoff cap, at most 2^32 - 1 ms.
 valid(backoff_ms, {First, Largest}) when ?IS_POS(First), ?IS_POS(Largest) ->
-    First =< Largest andalso Largest =< 16#FFFFFFFF;
+    First =< Largest andalso Largest =< ?MS_LIMIT;
 valid(deadline_ms, V) when ?IS_POS(V) ->
-    true;
+    V =< ?MS_LIMIT;
 %% A tick with no off value: no faster than 10 ms.
 valid(K, V) when
     (K =:= scan_ms orelse K =:= round_ms orelse K =:= pool_resync_ms orelse
         K =:= pool_completions_ms),
     is_integer(V)
 ->
-    V >= ?TICK_FLOOR_MS;
+    V >= ?TICK_FLOOR_MS andalso V =< ?MS_LIMIT;
 valid(pool_routes_ms, V) when is_integer(V) ->
     V >= ?TICK_FLOOR_MS andalso V =< 60000;
 valid(K, V) when
@@ -257,7 +260,9 @@ valid(pool_disruption_count, V) ->
     V =:= infinity orelse (?IS_NON_NEG(V) andalso V =< 16#FFFFFFFFFFFFFFFF);
 valid(pool_disruption_percent, V) when is_integer(V) ->
     V >= 0 andalso V =< 100;
-valid(K, V) when (K =:= settle_ms orelse K =:= floor), ?IS_NON_NEG(V) ->
+valid(settle_ms, V) when ?IS_NON_NEG(V) ->
+    V =< ?MS_LIMIT;
+valid(floor, V) when ?IS_NON_NEG(V) ->
     true;
 valid(pool, V) ->
     V =:= none orelse V =:= on;
@@ -268,7 +273,7 @@ valid(pool_layout, {Small, Large, Base}) when
 ->
     Small + Large > 0 andalso Base + Small + Large =< ?CHILD_LIMIT;
 valid(slot_backoff_ms, {First, Cap}) when ?IS_POS(First), ?IS_POS(Cap) ->
-    First =< Cap andalso Cap =< 16#FFFFFFFF;
+    First =< Cap andalso Cap =< ?MS_LIMIT;
 valid(slot_budget, V) ->
     V =:= infinity orelse ?IS_POS(V);
 valid(pool_poison_budget, V) ->
@@ -290,10 +295,11 @@ valid(degraded_percent, V) when is_integer(V) ->
     V >= 0 andalso V =< 100;
 valid(K, V) when
     (K =:= round_deadline_ms orelse K =:= start_deadline_ms orelse K =:= slot_window_ms orelse
-        K =:= class_period_us orelse K =:= pool_drain_deadline_ms orelse
-        K =:= pool_settle_deadline_ms),
+        K =:= pool_drain_deadline_ms orelse K =:= pool_settle_deadline_ms),
     ?IS_POS(V)
 ->
+    V =< ?MS_LIMIT;
+valid(class_period_us, V) when ?IS_POS(V) ->
     true;
 valid(_Key, _Value) ->
     false.

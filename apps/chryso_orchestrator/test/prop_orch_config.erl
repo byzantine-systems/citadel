@@ -38,6 +38,8 @@ against the real `chryso_orchestrator_app:validate/1`:
 pos() -> integer(1, 1 bsl 40).
 non_neg() -> integer(0, 1 bsl 40).
 u32() -> integer(1, 16#FFFFFFFF).
+%% A wait: up to 2^32 - 1 ms, with the top drawn on purpose.
+ms(Least) -> oneof([integer(Least, 60000), integer(Least, 16#FFFFFFFF), 16#FFFFFFFF]).
 
 good(device) ->
     chryso_root_files;
@@ -47,7 +49,9 @@ good(drivers) ->
     ?LET(L, non_empty(list(integer(0, 62))), lists:usort(L));
 good(K) when K =:= backoff_ms; K =:= slot_backoff_ms ->
     ?LET({A, B}, {u32(), u32()}, {min(A, B), max(A, B)});
-good(K) when K =:= settle_ms; K =:= floor; K =:= grace_rounds -> non_neg();
+good(settle_ms) ->
+    ms(0);
+good(K) when K =:= floor; K =:= grace_rounds -> non_neg();
 good(pool) ->
     elements([none, on]);
 good(pool_layout) ->
@@ -69,7 +73,7 @@ good(pool_routes_ms) ->
     integer(10, 60000);
 %% A tick with no off value is at least 10 ms.
 good(K) when K =:= scan_ms; K =:= round_ms; K =:= pool_resync_ms; K =:= pool_completions_ms ->
-    integer(10, 1 bsl 40);
+    ms(10);
 good(K) when K =:= pool_dispatch_burst; K =:= pool_dispatch_window_ms -> u32();
 good(pool_max_pending) ->
     integer(1, 65536);
@@ -77,8 +81,10 @@ good(pool_metrics_ring) ->
     integer(1, 65536);
 good(degraded_percent) ->
     integer(0, 100);
+good(class_period_us) ->
+    pos();
 good(_PositiveMs) ->
-    pos().
+    ms(1).
 
 keys() -> lists:sort(maps:keys(chryso_orch_config:shapes())).
 
