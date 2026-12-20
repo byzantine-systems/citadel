@@ -26,6 +26,7 @@ Every law is checked after every step:
 | never published after its deadline | the deadline check before publishing dropped | prop_dispatch_laws (deadline) |
 | replay | an effect computed from state outside the input (a counter in the process dictionary) | prop_dispatch_laws (replay) |
 | caller ids stay below the DRAIN ids | the id bound dropped from the submit | prop_a_caller_id_is_below_the_drain_ids |
+| caller ids start at 1 | the lower bound dropped from the submit | prop_a_caller_id_is_below_the_drain_ids |
 | a route carries its journal head | the head dropped when the ledger is made | prop_a_route_carries_its_journal_head |
 | G1 gate | the ledger fact left out of the gate | prop_dispatch_laws (g4) |
 | G1 gate | drained reported on the fence alone | prop_dispatch_laws (g1) |
@@ -1098,9 +1099,6 @@ reduce({reply, ok, _}) -> {reply, ok};
 reduce({reply, failed, _}) -> {reply, failed};
 reduce(K) -> K.
 
-%% A DRAIN entry's id is `2^63 + (K bsl 40) + G`, so a submit under an id
-%% from 2^63 up is refused as a caller bug, and the last id below it is
-%% taken.
 %% A slot routed with head H starts there: a publish whose reply was lost is
 %% placed by a probe that reads H + 1, and withdrawn by one that reads H.
 prop_a_route_carries_its_journal_head() ->
@@ -1139,10 +1137,17 @@ prop_a_route_carries_its_journal_head() ->
         end
     ).
 
+%% A DRAIN entry's id is `2^63 + (K bsl 40) + G`, so a submit under an id
+%% from 2^63 up is refused as a caller bug, as is one below 1, and every id
+%% between is taken, the last included.
 prop_a_caller_id_is_below_the_drain_ids() ->
     ?FORALL(
-        {Over, Under},
-        {oneof([0, 1, range(0, 1 bsl 44)]), oneof([1, 2, range(1, 1 bsl 62)])},
+        {Over, Under, Low},
+        {
+            oneof([0, 1, range(0, 1 bsl 44)]),
+            oneof([1, 2, (1 bsl 63) - 1, range(1, (1 bsl 63) - 1)]),
+            oneof([0, -1, ?LET(N, range(0, 1 bsl 70), -N)])
+        },
         begin
             Core = chryso_dispatch_core:new(
                 #{slot_max => 13, keep => 8, burst => 64, window => 1000}, 0
@@ -1157,8 +1162,16 @@ prop_a_caller_id_is_below_the_drain_ids() ->
                     )
                 end)
             end,
-            {raised, function_clause} =:= Submit((1 bsl 63) + Over) andalso
-                {returned, [{reply, (1 bsl 63) - Under, {rejected, noslot}}]} =:=
-                    Submit((1 bsl 63) - Under)
+            Taken = (1 bsl 63) - Under,
+            Seen = [Submit((1 bsl 63) + Over), Submit(Low), Submit(Taken)],
+            ?WHENFAIL(
+                io:format("ids ~p~noutcomes ~p~n", [[(1 bsl 63) + Over, Low, Taken], Seen]),
+                Seen =:=
+                    [
+                        {raised, function_clause},
+                        {raised, function_clause},
+                        {returned, [{reply, Taken, {rejected, noslot}}]}
+                    ]
+            )
         end
     ).

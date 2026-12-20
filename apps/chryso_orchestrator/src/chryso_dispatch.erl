@@ -89,8 +89,8 @@ how often completions and routes are read, and where routes come from.
     log_limit => pos_integer()
 }.
 
--doc "One incarnation's caller side: its counters, its epoch and its bound.".
--opaque handle() :: {atomics:atomics_ref(), integer(), pos_integer()}.
+-doc "One incarnation's caller side (its counters, epoch and bound), or none yet.".
+-opaque handle() :: none | {atomics:atomics_ref(), integer(), pos_integer()}.
 
 -type data() :: #{
     core := chryso_dispatch_core:model(),
@@ -124,8 +124,8 @@ how often completions and routes are read, and where routes come from.
 start_link(Config) ->
     gen_server:start_link({local, ?NAME}, ?MODULE, Config, []).
 
--doc "This incarnation's counters, epoch and bound, or `none` before any started.".
--spec handle() -> handle() | none.
+-doc "The newest incarnation's handle. Before any started, one that answers `{error, down}`.".
+-spec handle() -> handle().
 handle() ->
     persistent_term:get({?MODULE, handle}, none).
 
@@ -140,9 +140,7 @@ submit(Class, Request, DeadlineMs) ->
     submit(handle(), Class, Request, DeadlineMs).
 
 -doc "`submit/3` against a handle already read: `{error, down}` when it is another incarnation's.".
--spec submit(
-    handle() | none, chryso_route:class(), chryso_dispatch_core:request(), pos_integer()
-) ->
+-spec submit(handle(), chryso_route:class(), chryso_dispatch_core:request(), pos_integer()) ->
     chryso_dispatch_core:answer() | {busy, pending} | {error, timeout | down}.
 submit(Handle, Class, #{workload := W, payload := P} = Request, DeadlineMs) when
     is_integer(Class),

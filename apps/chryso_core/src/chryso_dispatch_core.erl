@@ -106,7 +106,9 @@ Laws (`prop_dispatch_core`), each with the planted defect that breaks it:
 """.
 
 -export([new/2, step/2, replay/2, view/1, pending/1, in_flight/1, stats/2]).
--export_type([model/0, input/0, effect/0, answer/0, config/0, request/0, stats/0]).
+-export_type([
+    model/0, input/0, effect/0, answer/0, config/0, request/0, request_id/0, stats/0
+]).
 
 %% DRAIN entries take their request ids from here up.
 -define(DRAIN_IDS, (1 bsl 63)).
@@ -142,9 +144,12 @@ Laws (`prop_dispatch_core`), each with the planted defect that breaks it:
     | {rejected, noslot | expired | stale}
     | {retry, moved | draining}.
 
+-doc "A caller's request id: below `1 bsl 63`, where the DRAIN ids start.".
+-type request_id() :: 1..16#7FFFFFFFFFFFFFFF.
+
 -doc "One input.".
 -type input() ::
-    {submit, pos_integer(), chryso_route:class(), request(), non_neg_integer(), non_neg_integer()}
+    {submit, request_id(), chryso_route:class(), request(), non_neg_integer(), non_neg_integer()}
     | {cancel, pos_integer()}
     | {routes, [chryso_route:route()]}
     | {drain, non_neg_integer(), pos_integer()}
