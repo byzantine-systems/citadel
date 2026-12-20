@@ -258,7 +258,9 @@ liveness_crashes_leave_workloads_alone(_) ->
             Old = whereis(Name),
             kill(Old),
             Back = until(fun() -> is_pid(whereis(Name)) andalso whereis(Name) =/= Old end),
-            timer:sleep(200),
+            %% The fleet decides from a read, so one taken from here on shows
+            %% whatever the crash made it do.
+            ok = chryso_controller:scan(chryso_pool_fleet, 5000),
             {Name, Back, phase(0), gen(0), whereis(chryso_pool_fleet) =:= Fleet}
         end
      || Name <- Names

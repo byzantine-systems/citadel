@@ -130,11 +130,11 @@ reached(Victims) ->
 
 %% Every kill after which the pool differs from what its law allows, in order.
 run(Victims) ->
-    Pids = setup(),
     try
+        ok = setup(),
         [W || {I, V} <- lists:enumerate(Victims), W <- crash(I, V)]
     after
-        cleanup(Pids)
+        cleanup()
     end.
 
 crash(I, Victim) ->
@@ -143,7 +143,7 @@ crash(I, Victim) ->
     kill(Old),
     Back = until(fun() -> is_pid(pid(Victim)) andalso pid(Victim) =/= Old end),
     Settled = until(fun() -> settled(side(Victim), Before) end),
-    timer:sleep(100),
+    _ = absorbed(),
     case {Back, Settled, judge(side(Victim), Before, seen())} of
         {ok, ok, []} -> [];
         {B, S, Diff} -> [{I, Victim, B, S, Diff}]
@@ -151,11 +151,11 @@ crash(I, Victim) ->
 
 %% Every echo whose answer its law forbids, in order.
 serve(Cmds) ->
-    Pids = setup(),
     try
+        ok = setup(),
         served(Cmds)
     after
-        cleanup(Pids)
+        cleanup()
     end.
 
 served(Cmds) ->
@@ -180,10 +180,11 @@ served(Cmds) ->
                 [ok = chryso_fake_pool:wake_mode(K, Mode) || K <- [0, 1]],
                 Payload = integer_to_binary(I),
                 Request = #{workload => 1, payload => Payload},
+                Fed = fed(),
                 C = spawn(fun() ->
                     Self ! {answer, self(), chryso_dispatch:submit(0, Request, 10000)}
                 end),
-                timer:sleep(30),
+                _ = until(fun() -> fed() > Fed end),
                 [{C, Payload, last} | Acc]
         end,
         [],
@@ -295,16 +296,36 @@ setup() ->
         [{7, 0}, {8, 0}, {9, 1}]
     ),
     ok = until(fun() -> lists:all(fun(K) -> phase(K) =:= ready end, ?SLOTS) end),
-    ok = until(fun() -> lists:all(fun(K) -> is_pid(pid({slot, K})) end, ?SLOTS) end),
-    [Root, Pool].
+    ok = until(fun() -> lists:all(fun(K) -> is_pid(pid({slot, K})) end, ?SLOTS) end).
 
-cleanup([Root, Pool]) ->
-    Ref = monitor(process, Pool),
-    exit(Pool, shutdown),
-    receive
-        {'DOWN', Ref, process, Pool, _} -> ok
-    end,
-    kill(Root),
+%% The fleet has absorbed a read taken from here on, so what a crash made
+%% it do shows. `down` when it is not there to ask.
+absorbed() ->
+    case raises:outcome(fun() -> chryso_controller:scan(chryso_pool_fleet, 2000) end) of
+        {returned, ok} -> ok;
+        _ -> down
+    end.
+
+%% The submits the dispatcher has taken from its mailbox.
+fed() ->
+    #{core := #{offered := N}} = chryso_dispatch:stats(),
+    N.
+
+%% By name, so a setup that raised part way is cleaned up as well. The
+%% dispatcher's handle goes too: the application's `stop/1` never runs here.
+cleanup() ->
+    _ = [
+        begin
+            Ref = monitor(process, Pool),
+            exit(Pool, shutdown),
+            receive
+                {'DOWN', Ref, process, Pool, _} -> ok
+            end
+        end
+     || Pool <- [whereis(chryso_pool_sup)], is_pid(Pool)
+    ],
+    _ = [kill(Root) || Root <- [whereis(chryso_root_port)], is_pid(Root)],
+    _ = persistent_term:erase({chryso_dispatch, handle}),
     ok = chryso_fake_pool:stop().
 
 config() ->

@@ -97,18 +97,24 @@ old(N, Olds) ->
 run(Cmds) ->
     {ok, _} = application:ensure_all_started(telemetry),
     {ok, _} = chryso_fake_pool:start(?LAYOUT),
-    {ok, Port} = chryso_pool_port:start_link(chryso_fake_pool, ?LAYOUT),
-    unlink(Port),
-    ok = until(fun chryso_fake_pool:held/0),
-    S0 = #{dispatcher => dispatcher(), olds => [], waiting => [], wrong => []},
-    #{dispatcher := D, waiting := Waiting, wrong := Wrong} = lists:foldl(
-        fun({I, Cmd}, S) -> step(I, Cmd, S) end, S0, lists:enumerate(Cmds)
-    ),
-    kill(D),
-    Last = [{left, A} || A <- answers(Waiting), A =/= {error, down}],
-    kill(Port),
-    ok = chryso_fake_pool:stop(),
-    lists:reverse(Wrong) ++ Last.
+    try
+        {ok, Port} = chryso_pool_port:start_link(chryso_fake_pool, ?LAYOUT),
+        unlink(Port),
+        ok = until(fun chryso_fake_pool:held/0),
+        S0 = #{dispatcher => dispatcher(), olds => [], waiting => [], wrong => []},
+        #{dispatcher := D, waiting := Waiting, wrong := Wrong} = lists:foldl(
+            fun({I, Cmd}, S) -> step(I, Cmd, S) end, S0, lists:enumerate(Cmds)
+        ),
+        kill(D),
+        lists:reverse(Wrong) ++ [{left, A} || A <- answers(Waiting), A =/= {error, down}]
+    after
+        %% A run that raised leaves no name behind for the next one.
+        _ = [
+            kill(P)
+         || Name <- [chryso_dispatch, chryso_pool_port], P <- [whereis(Name)], is_pid(P)
+        ],
+        ok = chryso_fake_pool:stop()
+    end.
 
 step(I, fresh, #{waiting := Waiting} = S) when length(Waiting) >= ?MAX ->
     Got = chryso_dispatch:submit(0, ?REQUEST, 1000),
