@@ -11,9 +11,9 @@ START or STOP does.
 
 A commit's success carries the identity CRC `chryso_pool_identity`
 computes from what was committed, so readiness is judged under the CRC the
-BEAM wrote. Root's results are classed as `chryso_effect` classes them:
-`ok` and `already_done` acted, `stale` and `rate_limited` retry, anything
-else refused. An answer that is no outcome (never sent, or lost) feeds
+BEAM wrote. Root's results are classed here: `ok` and `already_done`
+acted, `stale` and `rate_limited` retry, anything else refused (the driver
+lifecycle counts `stale` as acted). An answer that is no outcome (never sent, or lost) feeds
 nothing, so the deadline settles it, and a lost read feeds nothing either:
 a slot is never judged from an unread pool.
 

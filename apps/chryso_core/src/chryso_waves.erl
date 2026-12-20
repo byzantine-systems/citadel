@@ -26,7 +26,8 @@ Laws (`prop_waves`): no wave emits while an earlier one is not ready; an
 open gate is transparent (a wave behind an always-ready one decides as it
 would alone); a closed gate holds everything; opening a gate releases
 exactly what the wave plans then; and `waves(A ++ B)` decides as
-`waves([waves(A) | B])`, tags nested, so waves compose as a monoid.
+`waves([waves(A) | B])`, tags nested, so nesting a prefix changes no
+decision. No identity is claimed, since an empty list is refused.
 """.
 -behaviour(chryso_reconciler).
 

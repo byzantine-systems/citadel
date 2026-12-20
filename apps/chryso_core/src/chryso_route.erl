@@ -1,8 +1,9 @@
 -module(chryso_route).
 -moduledoc """
 Which slot takes a request (B6.7, law D2). A route is a fact about one slot
-as the pool last observed it: its class and the generation it is deployed
-at (`chryso_slots:deployed/2`). A slot that is not deployed has no route.
+as the fleet last reported it: its class, the generation it is ready at
+(`chryso_slot_fleet:ready_routes/1`) and its journal's head. A slot that
+is not ready has no route.
 
 `pick/3` takes the request's class, the routes, and each slot's pending
 count with the per-slot bound. It chooses among the routes of that class
