@@ -84,8 +84,19 @@ cleanup(Sup) ->
     ok = chryso_fake_pool:stop(),
     chryso_fake_root:stop().
 
+%% None while the slot supervisor is down or restarting.
 children() ->
-    [Pid || {_, Pid, _, _} <- supervisor:which_children(chryso_slot_sup), is_pid(Pid)].
+    case whereis(chryso_slot_sup) of
+        undefined ->
+            [];
+        Sup ->
+            Asked = gen_server:send_request(Sup, which_children),
+            case gen_server:receive_response(Asked, 5000) of
+                {reply, Children} -> [Pid || {_, Pid, _, _} <- Children, is_pid(Pid)];
+                timeout -> [];
+                {error, {_Reason, _Ref}} -> []
+            end
+    end.
 
 the_operator_keeps_one_controller_per_slot(_) ->
     Names = [whereis(chryso_slots:name(K)) || K <- [0, 1, 2]],
