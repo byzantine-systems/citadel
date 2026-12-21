@@ -19,6 +19,7 @@
         chryso_pool_fleet,
         chryso_dispatch,
         chryso_metrics_sup,
+        chryso_metrics_retrying,
         chryso_metrics
     ]},
     {applications, [kernel, stdlib, telemetry, chryso_core, chryso_abi]},
@@ -39,6 +40,7 @@
         chryso_orchestrator,
         chryso_orchestrator_app,
         chryso_orchestrator_sup,
+        chryso_orphans,
         chryso_pool_device,
         chryso_pool_files,
         chryso_pool_identity,
