@@ -1,37 +1,71 @@
 -module(prop_pool_restart).
 -moduledoc """
-What a crash under `chryso_pool_sup` touches. A run kills processes of a
-pool with three ready slots, at most two of the supervisor's own children
-(its intensity is three).
+What a crash under `chryso_pool_sup` renews and what it keeps, over a pool
+with three ready slots. The pool's own children start in the order `?OWN`
+gives; a slot's tree and its liveness controller hang under the second.
 
-- **R1**: a liveness crash (slot controller, `chryso_slot_sup`, keeper,
-  operator, sampler) keeps the port, fleet, dispatcher and every slot's
-  generation.
-- **R2**: a dispatcher crash keeps the port, fleet and every generation.
-- **R3**: a fleet crash keeps the port and readies every slot at a newer
-  generation.
+- **T1**: a liveness controller's crash renews it alone, and four in a row
+  leave its tree standing. A slot tree's end renews that tree and its
+  controller alone.
+- **T4**: a dispatcher crash keeps the port, every slot tree and
+  controller, the fleet and every generation.
+- **T5**: a fleet crash keeps the port and every slot tree and controller,
+  and readies every slot at a newer generation.
+- **T6**: a keeper, operator or sampler supervisor crash keeps everything
+  started before it and every generation.
+- **T7**: a port crash renews everything, a slot tree supervisor crash
+  everything but the port.
+- **T8**: four crashes of the pool's own children within 10 s stop the pool
+  with reason `shutdown`, and every process under it. Three do not.
+- **T9**: a killed supervisor costs the pool one restart and no slot a
+  crash, even while the children it left still hold their names (S47).
 
 - **I1**: an `ok` answer carries its own request's result, whatever a
   dispatcher that ended left in the journal (`one_request_per_id` in
   `specs/pool`).
 - **I2**: every request made after the last dispatcher crash is served.
 
+A supervisor counts restarts by the second, so T8 claims a stop only for
+kills spanning under 10 s and none between 10 and 11 s.
+
 | Planted defect | Caught by |
 |---|---|
 | request ids starting again in each dispatcher | prop_an_answer_is_its_own_request (I1) |
-| the keeper and operator ahead of the fleet | prop_a_crash_touches_only_what_follows_it (R1) |
-| the dispatcher ahead of the fleet | prop_a_crash_touches_only_what_follows_it (R2) |
-| a restarted fleet not adopting its slots | prop_a_crash_touches_only_what_follows_it (R3) |
+| the slot trees after the dispatcher (W48) | prop_a_crash_touches_only_what_follows_it (T4) |
+| the slot trees after the fleet | prop_a_crash_touches_only_what_follows_it (T5) |
+| the keeper and operator ahead of the fleet | prop_a_crash_touches_only_what_follows_it (T6) |
+| the dispatcher ahead of the fleet | prop_a_crash_touches_only_what_follows_it (T4) |
+| a restarted fleet not adopting its slots | prop_a_crash_touches_only_what_follows_it (T5) |
+| slot trees `transient` under their supervisor | prop_a_crash_touches_only_what_follows_it (T1) |
+| the liveness controller `permanent` in its tree | prop_a_liveness_loop_keeps_its_tree (T1) |
+| the pool's intensity 4 | prop_the_fourth_crash_stops_the_pool (T8) |
+| the pool's intensity 2 | prop_the_fourth_crash_stops_the_pool (T8) |
+| `chryso_metrics_sup` not reaping | prop_a_killed_supervisor_costs_one_restart (T9) |
+| `chryso_slot_tree_sup` not reaping | prop_a_killed_supervisor_costs_one_restart (T9) |
 """.
 -include_lib("proper/include/proper.hrl").
 
 -export([prop_a_crash_touches_only_what_follows_it/0, prop_every_victim_is_reached/0]).
+-export([prop_each_own_child_renews_what_follows_it/0]).
+-export([prop_a_liveness_loop_keeps_its_tree/0, prop_the_fourth_crash_stops_the_pool/0]).
+-export([prop_a_killed_supervisor_costs_one_restart/0]).
 -export([prop_an_answer_is_its_own_request/0]).
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
 
 -define(LAYOUT, #{classes => [0, 0, 1], child_base => 6}).
 -define(SLOTS, [0, 1, 2]).
--define(LIVENESS, [chryso_slot_sup, chryso_slot_keeper, chryso_pool_operator, chryso_metrics_sup]).
+%% The pool supervisor's children, in start order.
+-define(OWN, [
+    chryso_pool_port,
+    chryso_slot_tree_sup,
+    chryso_pool_fleet,
+    chryso_dispatch,
+    chryso_slot_keeper,
+    chryso_pool_operator,
+    chryso_metrics_sup
+]).
+%% The window of the pool's intensity and of a slot tree's.
+-define(WINDOW_MS, 10000).
 
 prop_a_crash_touches_only_what_follows_it() ->
     proper:numtests(
@@ -40,12 +74,27 @@ prop_a_crash_touches_only_what_follows_it() ->
             Victims,
             victims(),
             begin
-                Wrong = run(Victims),
+                {_Span, Wrong} = run(Victims),
                 ?WHENFAIL(
                     io:format("victims ~0p~nwrong ~0p~n", [Victims, Wrong]),
                     aggregate([side(V) || V <- Victims], Wrong =:= [])
                 )
             end
+        )
+    ).
+
+%% T4 to T7 once for each of the pool's own children, whatever the draw above
+%% reached.
+prop_each_own_child_renews_what_follows_it() ->
+    proper:numtests(
+        1,
+        ?FORALL(
+            Slot,
+            elements(?SLOTS),
+            conjunction([
+                {side(V), equals([], element(2, run([V])))}
+             || V <- ?OWN ++ [{tree, Slot}, {slot, Slot}]
+            ])
         )
     ).
 
@@ -57,11 +106,71 @@ prop_every_victim_is_reached() ->
             vector(200, victims()),
             begin
                 Seen = lists:usort(lists:append([reached(R) || R <- Runs])),
-                Want = lists:usort(
-                    [liveness_after_fleet, chryso_pool_fleet, chryso_dispatch] ++
-                        ?LIVENESS ++ [{slot, K} || K <- ?SLOTS]
-                ),
+                Want = lists:usort([after_fleet | [side(V) || V <- watched(), V =/= sampler(V)]]),
                 ?WHENFAIL(io:format("missing ~0p~n", [Want -- Seen]), Want -- Seen =:= [])
+            end
+        )
+    ).
+
+%% Four kills of one controller, which a tree that restarted it itself would
+%% not outlast.
+prop_a_liveness_loop_keeps_its_tree() ->
+    proper:numtests(
+        4,
+        ?FORALL(
+            K,
+            elements(?SLOTS),
+            begin
+                {Span, Wrong} = run(lists:duplicate(4, {slot, K})),
+                ?WHENFAIL(
+                    io:format("slot ~0p~nwrong ~0p~n", [K, Wrong]),
+                    aggregate([{in_window, Span < ?WINDOW_MS}], Wrong =:= [])
+                )
+            end
+        )
+    ).
+
+prop_the_fourth_crash_stops_the_pool() ->
+    proper:numtests(
+        8,
+        ?FORALL(
+            Victims,
+            ?LET(N, elements([3, 4]), vector(N, elements(?OWN))),
+            begin
+                {Span, Outcome, Left} = spent(Victims),
+                Claim =
+                    case length(Victims) of
+                        3 -> up;
+                        4 when Span < ?WINDOW_MS -> {down, shutdown};
+                        4 when Span > ?WINDOW_MS + 1000 -> up;
+                        4 -> Outcome
+                    end,
+                ?WHENFAIL(
+                    io:format(
+                        "victims ~0p~nspan ~0p ms~noutcome ~0p, claimed ~0p~nleft ~0p~n",
+                        [Victims, Span, Outcome, Claim, Left]
+                    ),
+                    aggregate(
+                        [{length(Victims), Outcome}],
+                        Outcome =:= Claim andalso Left =:= []
+                    )
+                )
+            end
+        )
+    ).
+
+prop_a_killed_supervisor_costs_one_restart() ->
+    proper:numtests(
+        6,
+        ?FORALL(
+            Victim,
+            elements([chryso_metrics_sup, chryso_slot_tree_sup]),
+            begin
+                Wrong = orphaned(Victim),
+                ?WHENFAIL(
+                    io:format("victim ~0p~nwrong ~0p~n", [Victim, Wrong]),
+                    aggregate([Victim], Wrong =:= [])
+                )
             end
         )
     ).
@@ -104,49 +213,194 @@ victims() ->
     ?LET(N, range(1, 3), ?LET(Vs, vector(N, victim()), spared(Vs, 2))).
 
 spared([], _Left) -> [];
-spared([{slot, _} = V | Rest], Left) -> [V | spared(Rest, Left)];
+spared([{_, _} = V | Rest], Left) -> [V | spared(Rest, Left)];
 spared([_ | Rest], 0) -> spared(Rest, 0);
 spared([V | Rest], Left) -> [V | spared(Rest, Left - 1)].
 
 victim() ->
     frequency([
-        {4, elements(?LIVENESS)},
+        {5, elements(?OWN)},
         {3, {slot, elements(?SLOTS)}},
-        {2, chryso_pool_fleet},
-        {1, chryso_dispatch}
+        {2, {tree, elements(?SLOTS)}}
     ]).
 
-side({slot, _}) -> liveness;
-side(chryso_pool_fleet) -> fleet;
-side(chryso_dispatch) -> dispatch;
-side(_) -> liveness.
+side({Kind, _}) -> Kind;
+side(Own) -> Own.
 
+%% The sampler is watched and never a victim: its crashes are
+%% `chryso_slots_tests`'.
+sampler(V) when V =:= chryso_metrics; V =:= chryso_metrics_retrying -> V;
+sampler(_) -> none.
+
+%% `after_fleet`: a victim that keeps the fleet, struck after one that
+%% renewed it.
 reached(Victims) ->
-    Sides = [side(V) || V <- Victims],
-    After = lists:dropwhile(fun(S) -> S =/= fleet end, Sides),
-    [liveness_after_fleet || lists:member(liveness, After)] ++ Victims.
+    After = lists:dropwhile(fun(V) -> not newer(V) end, Victims),
+    [after_fleet || lists:any(fun(V) -> not newer(V) end, After)] ++ [side(V) || V <- Victims].
+
+%% --- the laws' table --------------------------------------------------------------
+
+%% What a kill of `Victim` renews: itself and what it holds and, for one of
+%% the pool's own children, everything started after it.
+renewed({slot, K}) ->
+    [{slot, K}];
+renewed({tree, K}) ->
+    [{tree, K}, {slot, K}];
+renewed(Own) ->
+    After = lists:dropwhile(fun(N) -> N =/= Own end, ?OWN),
+    After ++
+        [
+            N
+         || lists:member(chryso_metrics_sup, After), N <- [chryso_metrics_retrying, chryso_metrics]
+        ] ++
+        [V || lists:member(chryso_slot_tree_sup, After), K <- ?SLOTS, V <- [{tree, K}, {slot, K}]].
+
+%% A restarted fleet readies every slot at a newer generation.
+newer(Victim) ->
+    lists:member(chryso_pool_fleet, renewed(Victim)).
+
+watched() ->
+    ?OWN ++
+        [chryso_metrics_retrying, chryso_metrics] ++
+        [V || K <- ?SLOTS, V <- [{tree, K}, {slot, K}]].
 
 %% --- the run ----------------------------------------------------------------------
 
-%% Every kill after which the pool differs from what its law allows, in order.
+%% The time the kills took, and every kill after which the pool differs
+%% from what its law allows, in order.
 run(Victims) ->
     try
         ok = setup(),
-        [W || {I, V} <- lists:enumerate(Victims), W <- crash(I, V)]
+        T0 = now_ms(),
+        Wrong = [W || {I, V} <- lists:enumerate(Victims), W <- crash(I, V)],
+        {now_ms() - T0, Wrong}
     after
         cleanup()
     end.
 
 crash(I, Victim) ->
     Before = seen(),
-    Old = pid(Victim),
-    kill(Old),
-    Back = until(fun() -> is_pid(pid(Victim)) andalso pid(Victim) =/= Old end),
-    Settled = until(fun() -> settled(side(Victim), Before) end),
-    _ = absorbed(),
-    case {Back, Settled, judge(side(Victim), Before, seen())} of
-        {ok, ok, []} -> [];
-        {B, S, Diff} -> [{I, Victim, B, S, Diff}]
+    case maps:get(Victim, Before) of
+        Old when is_pid(Old) ->
+            kill(Old),
+            Settled = until(fun() -> settled(Victim, Before, seen()) end),
+            _ = absorbed(),
+            case {Settled, judge(Victim, Before, seen())} of
+                {ok, []} -> [];
+                {S, Diff} -> [{I, Victim, S, Diff}]
+            end;
+        Missing ->
+            [{I, Victim, missing, Missing}]
+    end.
+
+%% The kills' span, whether the pool is `up` or `{down, Why}`, and what a
+%% pool that went down left registered.
+spent(Victims) ->
+    try
+        ok = setup(),
+        Ref = monitor(process, whereis(chryso_pool_sup)),
+        T0 = now_ms(),
+        {Last, Struck} = lists:foldl(
+            fun
+                (V, {_, up}) -> strike(V, Ref);
+                (_, Ended) -> Ended
+            end,
+            {T0, up},
+            Victims
+        ),
+        Outcome =
+            case Struck of
+                up -> down(Ref, 300);
+                Ended -> Ended
+            end,
+        Left =
+            case Outcome of
+                {down, _} ->
+                    _ = until(fun() -> registered_under() =:= [] end),
+                    registered_under();
+                _ ->
+                    []
+            end,
+        {Last - T0, Outcome, Left}
+    after
+        cleanup()
+    end.
+
+%% One kill, then the pool down or every one of its children running again.
+strike(Victim, Ref) ->
+    Before = seen(),
+    case maps:get(Victim, Before) of
+        Old when is_pid(Old) ->
+            kill(Old),
+            At = now_ms(),
+            {At, restarted(Victim, Before, Ref, 600)};
+        Missing ->
+            {now_ms(), {missing, Victim, Missing}}
+    end.
+
+restarted(_Victim, _Before, _Ref, 0) ->
+    timeout;
+restarted(Victim, Before, Ref, N) ->
+    Now = seen(),
+    Back =
+        lists:all(fun(V) -> is_pid(maps:get(V, Now)) end, ?OWN) andalso
+            lists:all(
+                fun(V) -> maps:get(V, Now) =/= maps:get(V, Before) end,
+                [V || V <- renewed(Victim), lists:member(V, ?OWN)]
+            ),
+    case {down(Ref, 10), Back} of
+        {{down, Why}, _} -> {down, Why};
+        {up, true} -> up;
+        {up, false} -> restarted(Victim, Before, Ref, N - 1)
+    end.
+
+down(Ref, Ms) ->
+    receive
+        {'DOWN', Ref, process, _, Why} -> {down, Why}
+    after Ms -> up
+    end.
+
+registered_under() ->
+    [V || V <- watched(), is_pid(pid(V))].
+
+%% One kill of a supervisor whose children cannot end: they are suspended,
+%% so they hold their names until someone kills them.
+orphaned(Victim) ->
+    try
+        ok = setup(),
+        ok = sup_reports:watch(),
+        Held = [pid(V) || V <- holds(Victim)],
+        try
+            _ = [true = erlang:suspend_process(P) || P <- Held],
+            _ = sup_reports:taken(chryso_pool_sup),
+            Wrong = crash(1, Victim),
+            Cost = sup_reports:taken(chryso_pool_sup),
+            Wrong ++
+                [{cost, Cost} || Cost =/= [child_terminated]] ++
+                [{left, P} || P <- Held, is_process_alive(P)] ++
+                [{charged, K} || K <- charged()]
+        after
+            _ = [kill(P) || P <- Held, is_process_alive(P)]
+        end
+    after
+        _ = sup_reports:unwatch(),
+        cleanup()
+    end.
+
+holds(chryso_metrics_sup) -> [chryso_metrics_retrying];
+holds(chryso_slot_tree_sup) -> [{tree, K} || K <- ?SLOTS].
+
+%% The slots the keeper holds a crash for, or `unknown` when it is down.
+charged() ->
+    case whereis(chryso_slot_keeper) of
+        undefined ->
+            [unknown];
+        Keeper ->
+            Asked = gen_server:send_request(Keeper, read),
+            case gen_server:receive_response(Asked, 5000) of
+                {reply, #{windows := Windows}} -> [K || K := [_ | _] <- Windows];
+                _ -> [unknown]
+            end
     end.
 
 %% Every echo whose answer its law forbids, in order.
@@ -224,43 +478,54 @@ allowed(_When, P, {ok, P}) -> true;
 allowed(old, _P, {error, down}) -> true;
 allowed(_When, _P, _A) -> false.
 
-%% Liveness is whole again, and after a fleet crash every slot was adopted.
-settled(Side, #{slots := Slots}) ->
-    lists:all(fun(K) -> is_pid(pid({slot, K})) end, ?SLOTS) andalso
-        lists:all(fun is_pid/1, [pid(C) || C <- ?LIVENESS]) andalso
-        lists:all(
-            fun({K, _, G}) ->
-                phase(K) =:= ready andalso (Side =/= fleet orelse gen(K) > G)
-            end,
-            Slots
-        ).
+%% Every watched process runs, what the kill renews is new, and every slot
+%% is ready, at a newer generation after a fleet restart.
+settled(Victim, Before, Now) ->
+    lists:all(fun(V) -> is_pid(maps:get(V, Now)) end, watched()) andalso
+        stale(Victim, Before, Now) =:= [] andalso
+        generations(newer(Victim), Before, Now) =:= [] andalso
+        lists:all(fun({_, P, _}) -> P =:= ready end, maps:get(slots, Now)).
 
-judge(liveness, Before, After) ->
-    differ([port, fleet, dispatch, slots], Before, After);
-judge(dispatch, Before, After) ->
-    differ([port, fleet, slots], Before, After);
-judge(fleet, #{slots := Was} = Before, #{slots := Now} = After) ->
-    Older = [
-        {K, P, G}
-     || {{K, _, G0}, {K, P, G}} <- lists:zip(Was, Now), P =/= ready orelse G =< G0
-    ],
-    differ([port], Before, After) ++ [{slots, Was, Now} || Older =/= []].
-
-differ(Keys, Before, After) ->
+judge(Victim, Before, After) ->
+    Renewed = renewed(Victim),
     [
-        {K, maps:get(K, Before), maps:get(K, After)}
-     || K <- Keys, maps:get(K, Before) =/= maps:get(K, After)
+        {kept, V, maps:get(V, Before), maps:get(V, After)}
+     || V <- watched(), not lists:member(V, Renewed), maps:get(V, Before) =/= maps:get(V, After)
+    ] ++ stale(Victim, Before, After) ++ generations(newer(Victim), Before, After).
+
+stale(Victim, Before, After) ->
+    [
+        {renewed, V, maps:get(V, After)}
+     || V <- renewed(Victim),
+        not is_pid(maps:get(V, After)) orelse maps:get(V, After) =:= maps:get(V, Before)
     ].
 
+generations(false, #{slots := Was}, #{slots := Now}) ->
+    [{slots, Was, Now} || Was =/= Now];
+generations(true, #{slots := Was}, #{slots := Now}) ->
+    Older = [
+        {K, P, G}
+     || {{K, _, G0}, {K, P, G}} <- lists:zip(Was, Now),
+        P =/= ready orelse not is_integer(G) orelse G =< G0
+    ],
+    [{slots, Was, Now} || Older =/= []].
+
+%% One observation: every watched name resolved once, and the fleet's view.
 seen() ->
-    #{
-        port => pid(chryso_pool_port),
-        fleet => pid(chryso_pool_fleet),
-        dispatch => pid(chryso_dispatch),
-        slots => [{K, phase(K), gen(K)} || K <- ?SLOTS]
+    Fleet = fleet(),
+    Pids = #{V => pid(V) || V <- watched()},
+    Pids#{
+        slots => [
+            case Fleet of
+                #{K := #{phase := P, gen := G}} -> {K, P, G};
+                _ -> {K, unknown, unknown}
+            end
+         || K <- ?SLOTS
+        ]
     }.
 
 pid({slot, K}) -> whereis(chryso_slots:name(K));
+pid({tree, K}) -> whereis(chryso_slots:tree(K));
 pid(Name) -> whereis(Name).
 
 phase(K) ->
@@ -296,7 +561,7 @@ setup() ->
         [{7, 0}, {8, 0}, {9, 1}]
     ),
     ok = until(fun() -> lists:all(fun(K) -> phase(K) =:= ready end, ?SLOTS) end),
-    ok = until(fun() -> lists:all(fun(K) -> is_pid(pid({slot, K})) end, ?SLOTS) end).
+    ok = until(fun() -> lists:all(fun(V) -> is_pid(pid(V)) end, watched()) end).
 
 %% The fleet has absorbed a read taken from here on, so what a crash made
 %% it do shows. `down` when it is not there to ask.
@@ -352,6 +617,9 @@ config() ->
             seed => 1
         }
     }.
+
+now_ms() ->
+    erlang:monotonic_time(millisecond).
 
 kill(P) ->
     Ref = monitor(process, P),

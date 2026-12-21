@@ -1,25 +1,26 @@
 -module(chryso_pool_sup).
 -moduledoc """
-The pool, `rest_for_one`. A child restarts with those before it only when
-it cannot run on from their new incarnation:
+The pool, `rest_for_one`, 3 restarts in 10 s. A crash restarts what
+follows it:
 
 1. `chryso_pool_port`, the one owner of `/dev/chrysopool`.
-2. `chryso_pool_fleet`, the slot lifecycle (`chryso_slot_fleet`): which
+2. `chryso_slot_tree_sup`, one tree per slot (`chryso_slot_tree`) holding
+   that slot's processes, today its liveness controller.
+3. `chryso_pool_fleet`, the slot lifecycle (`chryso_slot_fleet`): which
    workload runs where, committed and started through the ports.
-3. `chryso_dispatch`, which routes work to the slots the lifecycle has
+4. `chryso_dispatch`, which routes work to the slots the lifecycle has
    ready.
-4. `chryso_slot_sup`, the slot liveness controllers.
-5. `chryso_slot_keeper`, which starts and watches them.
+5. `chryso_slot_keeper`, which starts and watches the trees' controllers.
 6. `chryso_pool_operator`, which keeps one controller per slot through the
    keeper and reports a hung slot to the fleet by name.
 7. `chryso_metrics_sup`, which keeps `chryso_metrics`, the sampler (B6.11),
    and keeps its crashes out of this supervisor's intensity.
 
-Liveness follows the lifecycle: a restarted fleet adopts every slot by STOP
-and a newer generation, so a liveness crash must not restart it. In return
-a fleet or dispatcher crash restarts liveness, whose windows read `unknown`
-until a round closes. A port crash restarts everything. Laws R1 to R3 in
-`prop_pool_restart`.
+The slot trees come right after the port, so no crash of the fleet, the
+dispatcher, the keeper or the operator reaches a slot's processes, and a
+slot's own crashes are its tree's, never this supervisor's (W48). The four
+after the trees keep the order they had. A restarted fleet adopts every
+slot by STOP and a newer generation. Laws T1 to T9 in `prop_pool_restart`.
 """.
 -behaviour(supervisor).
 
@@ -39,6 +40,7 @@ start_link(Config) ->
 -spec init(chryso_slots:config()) -> {ok, {supervisor:sup_flags(), [supervisor:child_spec()]}}.
 init(#{device := Device, layout := Layout} = Config) ->
     Flags = #{strategy => rest_for_one, intensity => 3, period => 10},
+    Slots = chryso_slots:slots(Config),
     Children = [
         #{
             id => chryso_pool_port,
@@ -47,6 +49,12 @@ init(#{device := Device, layout := Layout} = Config) ->
                     Device, Layout, #{scan_ms => maps:get(scan_ms, Config)}
                 ]},
             shutdown => 2000
+        },
+        #{
+            id => chryso_slot_tree_sup,
+            start => {chryso_slot_tree_sup, start_link, [Slots]},
+            type => supervisor,
+            shutdown => infinity
         },
         #{
             id => chryso_pool_fleet,
@@ -62,14 +70,11 @@ init(#{device := Device, layout := Layout} = Config) ->
             shutdown => 2000
         },
         #{
-            id => chryso_slot_sup,
-            start => {chryso_slot_sup, start_link, [Config]},
-            type => supervisor,
-            shutdown => infinity
-        },
-        #{
             id => chryso_slot_keeper,
-            start => {chryso_slot_keeper, start_link, [chryso_slots:slots(Config)]},
+            start =>
+                {chryso_slot_keeper, start_link, [
+                    #{K => chryso_slots:live_child(Config, K) || K <- Slots}
+                ]},
             shutdown => 2000
         },
         #{

@@ -7,7 +7,9 @@ and each kill restarts only what the supervision boundaries say.
 
 | Planted defect | Caught by |
 |---|---|
-| the slot supervisor restarting its children (`transient`) | a_killed_controller_comes_back_through_the_operator |
+| the keeper not starting a slot's tree before its controller | the setup, which waits for three controllers |
+| a registered name missing from the `.app.src` | every_registered_name_is_declared |
+| the keeper ahead of the slot trees in the pool | the_pool_starts_in_this_order_test |
 | the pool supervisor `one_for_all` | a_killed_keeper_leaves_the_controllers_running |
 | the top supervisor `rest_for_one` with the pool first | a_pool_crash_leaves_the_drivers_alone |
 | the top supervisor restarting a half that gave up | a_crash_looping_pool_stops_the_tree |
@@ -52,6 +54,7 @@ and each kill restarts only what the supervision boundaries say.
 slots_test_() ->
     {foreach, fun setup/0, fun cleanup/1, [
         fun the_operator_keeps_one_controller_per_slot/1,
+        fun every_registered_name_is_declared/1,
         fun a_wanted_idle_slot_is_deployed/1,
         fun a_stall_turns_hung/1,
         fun a_killed_controller_comes_back_through_the_operator/1,
@@ -84,23 +87,60 @@ cleanup(Sup) ->
     ok = chryso_fake_pool:stop(),
     chryso_fake_root:stop().
 
-%% None while the slot supervisor is down or restarting.
+%% Every slot's controller, through its tree.
 children() ->
-    case whereis(chryso_slot_sup) of
-        undefined ->
-            [];
-        Sup ->
-            Asked = gen_server:send_request(Sup, which_children),
-            case gen_server:receive_response(Asked, 5000) of
-                {reply, Children} -> [Pid || {_, Pid, _, _} <- Children, is_pid(Pid)];
-                timeout -> [];
-                {error, {_Reason, _Ref}} -> []
-            end
-    end.
+    slot_trees:controllers().
 
 the_operator_keeps_one_controller_per_slot(_) ->
     Names = [whereis(chryso_slots:name(K)) || K <- [0, 1, 2]],
-    [?_assert(lists:all(fun is_pid/1, Names)), ?_assertEqual(3, length(children()))].
+    Trees = [whereis(chryso_slots:tree(K)) || K <- [0, 1, 2]],
+    [
+        ?_assert(lists:all(fun is_pid/1, Names)),
+        ?_assertEqual(lists:sort(Names), lists:sort(children())),
+        ?_assertEqual(lists:sort(Trees), lists:sort(slot_trees:trees()))
+    ].
+
+%% The `.app.src` lists every name the running tree registers, but for the
+%% two each slot has, which follow the layout.
+every_registered_name_is_declared(Sup) ->
+    _ = application:load(chryso_orchestrator),
+    {ok, Declared} = application:get_key(chryso_orchestrator, registered),
+    PerSlot = [N || K <- [0, 1, 2], N <- [chryso_slots:name(K), chryso_slots:tree(K)]],
+    Running = [chryso_orchestrator_sup | names(Sup)],
+    ?_assertEqual(lists:sort(Declared), lists:sort(Running -- PerSlot)).
+
+names(Sup) ->
+    lists:flatmap(
+        fun({_Id, Pid, Type, _Mods}) ->
+            Own =
+                case process_info(Pid, registered_name) of
+                    {registered_name, Name} -> [Name];
+                    _ -> []
+                end,
+            case Type of
+                supervisor -> Own ++ names(Pid);
+                worker -> Own
+            end
+        end,
+        supervisor:which_children(Sup)
+    ).
+
+%% The order the restart laws (`prop_pool_restart`) are stated over.
+the_pool_starts_in_this_order_test() ->
+    {ok, {Flags, Children}} = chryso_pool_sup:init(?POOL),
+    ?assertEqual(#{strategy => rest_for_one, intensity => 3, period => 10}, Flags),
+    ?assertEqual(
+        [
+            chryso_pool_port,
+            chryso_slot_tree_sup,
+            chryso_pool_fleet,
+            chryso_dispatch,
+            chryso_slot_keeper,
+            chryso_pool_operator,
+            chryso_metrics_sup
+        ],
+        [Id || #{id := Id} <- Children]
+    ).
 
 a_wanted_idle_slot_is_deployed(_) ->
     ok = chryso_fake_pool:want(1, 2, 7),
@@ -116,11 +156,11 @@ a_stall_turns_hung(_) ->
     Hung = until(fun() -> live(0) =:= {false, hung} end),
     [?_assertEqual(ok, Hung), ?_assertNot(chryso_slots:deployed(0, 1))].
 
-%% Back as the keeper's second incarnation of the slot, with the slot
-%% supervisor and the keeper the same processes as before: the operator
+%% Back as the keeper's second incarnation of the slot, with its tree, the
+%% tree supervisor and the keeper the same processes as before: the operator
 %% restarted it, nobody else did.
 a_killed_controller_comes_back_through_the_operator(_) ->
-    SlotSup = whereis(chryso_slot_sup),
+    SlotSup = {whereis(chryso_slot_tree_sup), whereis(chryso_slots:tree(2))},
     Keeper = whereis(chryso_slot_keeper),
     Old = whereis(chryso_slots:name(2)),
     exit(Old, kill),
@@ -134,7 +174,7 @@ a_killed_controller_comes_back_through_the_operator(_) ->
     [
         ?_assertEqual(ok, Back),
         ?_assertEqual(3, length(children())),
-        ?_assertEqual(SlotSup, whereis(chryso_slot_sup)),
+        ?_assertEqual(SlotSup, {whereis(chryso_slot_tree_sup), whereis(chryso_slots:tree(2))}),
         ?_assertEqual(Keeper, whereis(chryso_slot_keeper)),
         ?_assertEqual({2, 2}, lists:keyfind(2, 1, Children))
     ].

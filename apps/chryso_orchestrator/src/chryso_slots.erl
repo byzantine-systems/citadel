@@ -3,7 +3,7 @@
 The pool's API, and the specs its controllers run from. Each slot has one
 liveness controller (`chryso_slot_live` on `chryso_controller`, through
 `chryso_slot_adapter`) registered as `name(K)`, started by
-`chryso_slot_keeper` under `chryso_slot_sup`. The pool operator
+`chryso_slot_keeper` in the slot's tree, `tree(K)`. The pool operator
 (`chryso_pool_set` through `chryso_operator_adapter`) is registered as
 `chryso_pool_operator` and keeps one controller running per slot.
 
@@ -16,7 +16,7 @@ Calls time out after 5 seconds. A slot whose controller is down answers
 slot index is below 63 (`slot()`), and any other raises.
 """.
 
--export([start_slot/2, slot_spec/2, operator_spec/1, fleet_spec/1, name/1, slots/1]).
+-export([live_child/2, slot_spec/2, operator_spec/1, fleet_spec/1, name/1, tree/1, slots/1]).
 -export([status/0, describe/1, want/3, revive/1, deployed/2]).
 -export([assign/2, release/1, reclaim/1, pardon/1, fleet/0, fleet_replay/0, ready_routes/1]).
 -export_type([config/0, fleet_config/0, slot/0]).
@@ -87,10 +87,15 @@ the pool degraded.
     atom() => term()
 }.
 
--doc "Slot `K`'s controller, for the slot supervisor.".
--spec start_slot(Config :: config(), K :: slot()) -> gen_statem:start_ret().
-start_slot(Config, K) ->
-    chryso_controller:start_link(name(K), slot_spec(Config, K)).
+-doc "Slot `K`'s controller as a child of its tree: `temporary`, since the operator restarts it.".
+-spec live_child(Config :: config(), K :: slot()) -> supervisor:child_spec().
+live_child(Config, K) ->
+    #{
+        id => live,
+        start => {chryso_controller, start_link, [name(K), slot_spec(Config, K)]},
+        restart => temporary,
+        shutdown => 2000
+    }.
 
 -doc "The engine spec of slot `K`'s controller. Its want is kept per slot.".
 -spec slot_spec(Config :: config(), K :: slot()) -> chryso_controller:spec().
@@ -229,8 +234,17 @@ The registered name of slot `K`'s controller. Root's child ids end below
 63, so no layout reaches that index, and no other integer has a name.
 """.
 -spec name(K :: slot()) -> atom().
-name(K) when is_integer(K), K >= 0, K < ?SLOT_LIMIT ->
-    binary_to_atom(<<"chryso_slot_", (integer_to_binary(K))/binary>>).
+name(K) ->
+    named(<<"chryso_slot_">>, K).
+
+-doc "The registered name of slot `K`'s tree (`chryso_slot_tree`), for the slots `name/1` names.".
+-spec tree(K :: slot()) -> atom().
+tree(K) ->
+    named(<<"chryso_slot_tree_">>, K).
+
+-spec named(binary(), slot()) -> atom().
+named(Prefix, K) when is_integer(K), K >= 0, K < ?SLOT_LIMIT ->
+    binary_to_atom(<<Prefix/binary, (integer_to_binary(K))/binary>>).
 
 -doc "The pool's slots, slot 0 first.".
 -spec slots(Config :: config()) -> [slot()].

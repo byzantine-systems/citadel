@@ -9,14 +9,15 @@ it accepts is one a timer takes, up to 2^32 - 1.
 
 The defaults live in one table. Two laws hold that over the pool's tree,
 which is each child's start arguments as `chryso_pool_sup:init/1` builds
-them plus slot 0's controller spec (the slot supervisor's own argument is
-the whole config, so it is left out).
+them. No child is handed the whole config, which would carry every key
+whether or not anything read it.
 
 - every key reaches the tree: another valid value for any one key changes
   it. `class_period_us` is the exception, since it decides only the round rule
 - no key is optional: the pool's config without any one key builds no tree
-- slot names: every slot of a valid layout has its own name, and an index
-  no layout reaches has none (`chryso_slots:name/1` raises)
+- slot names: every slot of a valid layout has its own name and its own
+  tree name, and an index no layout reaches has neither (`chryso_slots:name/1`
+  and `tree/1` raise)
 
 | Planted defect | Caught by |
 |---|---|
@@ -64,13 +65,15 @@ prop_only_a_slot_has_a_name() ->
             Config = (chryso_orchestrator_app:config())#{pool := on, pool_layout := Layout},
             {ok, #{pool := Pool}} = chryso_orchestrator_app:validate(Config),
             Slots = chryso_slots:slots(Pool),
-            Names = [chryso_slots:name(K) || K <- Slots],
+            Names = [N || K <- Slots, N <- [chryso_slots:name(K), chryso_slots:tree(K)]],
             Refused = raises:outcome(fun() -> chryso_slots:name(Outside) end),
+            NoTree = raises:outcome(fun() -> chryso_slots:tree(Outside) end),
             collect(
                 {slots, (length(Slots) + 15) div 16 * 16},
                 conjunction([
-                    {one_each, equals(length(Slots), length(lists:usort(Names)))},
-                    {outside, equals({raised, function_clause}, Refused)}
+                    {one_each, equals(2 * length(Slots), length(lists:usort(Names)))},
+                    {outside, equals({raised, function_clause}, Refused)},
+                    {no_tree, equals({raised, function_clause}, NoTree)}
                 ])
             )
         end
@@ -212,8 +215,7 @@ tree(Config) ->
 
 pool_tree(Pool) ->
     {ok, {_Flags, Children}} = chryso_pool_sup:init(Pool),
-    Starts = [{Id, Start} || #{id := Id, start := Start} <- Children, Id =/= chryso_slot_sup],
-    {Starts, chryso_slots:slot_spec(Pool, 0)}.
+    [{Id, Start} || #{id := Id, start := Start} <- Children].
 
 prop_one_bad_key_is_named() ->
     ?FORALL(
