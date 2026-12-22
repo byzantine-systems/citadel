@@ -473,6 +473,14 @@
       "each law kills its planted defect in a copy of the spec"
     ]
   },
+  "quint-fleet-spec": {
+    "kind": "pure",
+    "protects": [
+      "every module of the fleet spec typechecks and every run test passes, among them convergence after a random walk and the crash interleavings",
+      "the one-slot, follow, budget, poison, adoption, gate and stale-tell laws show no counterexample over 10000 sampled walks of 100 steps while every witness is reached",
+      "each law kills its planted defect in a copy of the spec"
+    ]
+  },
   "quint-verify": {
     "kind": "pure",
     "protects": [

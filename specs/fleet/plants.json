@@ -1,0 +1,30 @@
+{
+  "one_slot_per_workload": {
+    "from": "      kept' = table,\n      admitter' = { ...admitter, learned: SLOTS.mapBy(_ => None) },\n      units' = units,",
+    "to": "      kept' = kept,\n      admitter' = admitter,\n      units' = units,"
+  },
+  "units_follow_table": {
+    "from": "units.put(k, { ...u, phase: Quarantined, quarantines: n })",
+    "to": "units.put(k, { ...u, phase: Unassigned, owner: None })"
+  },
+  "budget_holds": {
+    "from": "| Release(_) => if (row.phase == Quarantined) Some(Quarantined) else Some(Draining)",
+    "to": "| Release(_) => Some(row.phase)"
+  },
+  "poison_refused": {
+    "from": "if (a.poison.get(w) >= POISON_BUDGET)",
+    "to": "if (a.poison.get(w) > POISON_BUDGET)"
+  },
+  "adopted_once": {
+    "from": "if (slot_of(t, w) == None) Bound(w) else Free",
+    "to": "Bound(w)"
+  },
+  "no_command_before_told": {
+    "from": "    u.told and (u.phase.in",
+    "to": "    (u.phase.in"
+  },
+  "stale_tell_ignored": {
+    "from": "if (seq <= u.applied) u",
+    "to": "if (seq < u.applied) u"
+  }
+}

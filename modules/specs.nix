@@ -1,6 +1,7 @@
 # The Quint spec of Root's restart policy, command fence and slots
-# (specs/root), and of the pool request path (specs/pool). quint-spec and
-# quint-pool-spec are their gates, quint-verify the bounded model check,
+# (specs/root), of the pool request path (specs/pool) and of which workload
+# each slot is for (specs/fleet). quint-spec, quint-pool-spec and
+# quint-fleet-spec are their gates, quint-verify the bounded model check,
 # quint-traces and quint-pool-traces the ITF corpora the C, Erlang and Python
 # models replay.
 # nixpkgs' quint bundles Apalache and the Rust evaluator, so nothing is fetched.
@@ -52,6 +53,15 @@
         fileset = pkgs.lib.fileset.unions [
           (pkgs.lib.fileset.fileFilter (file: file.hasExt "qnt") ../specs/pool)
           ../specs/pool/plants.json
+          (pkgs.lib.fileset.fileFilter (file: file.hasExt "qnt") ../specs/vendor)
+          ../specs/vendor/choreo/LICENSE
+        ];
+      };
+      fleet = pkgs.lib.fileset.toSource {
+        root = ../specs;
+        fileset = pkgs.lib.fileset.unions [
+          (pkgs.lib.fileset.fileFilter (file: file.hasExt "qnt") ../specs/fleet)
+          ../specs/fleet/plants.json
           (pkgs.lib.fileset.fileFilter (file: file.hasExt "qnt") ../specs/vendor)
           ../specs/vendor/choreo/LICENSE
         ];
@@ -160,6 +170,21 @@
             ${inPool}
             python3 ${../nix/check-quint-spec.py} ${pkgs.lib.getExe pkgs.quint} . \
               pool.qnt pool.qnt pool pool_test.qnt 10000 100 7
+            touch $out
+          '';
+
+      checks.quint-fleet-spec =
+        pkgs.runCommand "chrysopolis-quint-fleet-spec"
+          {
+            nativeBuildInputs = [ pkgs.python3 ];
+          }
+          ''
+            export HOME=$TMPDIR
+            cp -r ${fleet} specs
+            chmod -R u+w specs
+            cd specs/fleet
+            python3 ${../nix/check-quint-spec.py} ${pkgs.lib.getExe pkgs.quint} . \
+              fleet.qnt fleet.qnt fleet fleet_test.qnt 10000 100 7
             touch $out
           '';
 
