@@ -62,6 +62,8 @@ Laws (`prop_slot_fleet`), each with the planted defect that breaks it:
 
 -export([init/1, observe/2, event/2, plan/1, report/1, phase/1, kind/1, transitions/0, admit/2]).
 -export([slots/1, life/2, ready_routes/1, view/1]).
+%% For a slot on its own (`chryso_slot_unit`), so both read one rule.
+-export([adoptable/2]).
 -export_type([model/0, params/0, view/0]).
 
 -doc """
@@ -164,6 +166,8 @@ adopt(Facts, #{slots := Slots} = M) ->
     ),
     M#{slots := Slots1}.
 
+-doc "Whether Root's row shows the commit at generation `G` live or quarantined.".
+-spec adoptable(Root :: term(), G :: term()) -> boolean().
 adoptable(#{state := State, slot_generation := G}, G) ->
     State =:= live orelse State =:= quarantined;
 adoptable(_Root, _G) ->
