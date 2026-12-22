@@ -2,8 +2,8 @@
 # (specs/root), of the pool request path (specs/pool) and of which workload
 # each slot is for (specs/fleet). quint-spec, quint-pool-spec and
 # quint-fleet-spec are their gates, quint-verify the bounded model check,
-# quint-traces and quint-pool-traces the ITF corpora the C, Erlang and Python
-# models replay.
+# quint-traces, quint-pool-traces and quint-fleet-traces the ITF corpora the
+# C, Erlang and Python models replay.
 # nixpkgs' quint bundles Apalache and the Rust evaluator, so nothing is fetched.
 {
   perSystem =
@@ -87,6 +87,26 @@
                  | .vars |= map(sub("^pool::"; ""))
                  | .states |= map(with_entries(.key |= sub("^pool::"; "")))' \
             "$f" > ${dir}/itf/$(basename "$f")
+        done
+      '';
+      inFleet = ''
+        export HOME=$TMPDIR
+        cp -r ${fleet} specs
+        chmod -R u+w specs
+        cd specs/fleet
+      '';
+      # As poolTraces. Three run tests start from a random walk, so the tests
+      # take the walks' seed and one sample each.
+      fleetTraces = dir: ''
+        mkdir -p ${dir}/raw ${dir}/itf
+        quint run fleet.qnt --main fleet --mbt --seed 0x5eed \
+          --max-samples 64 --n-traces 64 --max-steps 60 \
+          --out-itf "${dir}/raw/trace_{seq}.itf.json" > ${dir}/run.log
+        quint test fleet_test.qnt --main fleet_test --seed 0x5eed --max-samples 1 \
+          --match "^($(grep -o '^  run [a-zA-Z]*Test' fleet_test.qnt | cut -d' ' -f4 | paste -sd'|'))$" \
+          --out-itf "${dir}/raw/test_{test}.itf.json" > ${dir}/test.log
+        for f in ${dir}/raw/*.itf.json; do
+          jq -S 'del(."#meta".timestamp, ."#meta".description)' "$f" > ${dir}/itf/$(basename "$f")
         done
       '';
     in
@@ -173,16 +193,34 @@
             touch $out
           '';
 
+      # Which workload each slot is for (specs/fleet), for prop_fleet_quint.
+      packages.quint-fleet-traces =
+        pkgs.runCommand "chrysopolis-quint-fleet-traces"
+          {
+            nativeBuildInputs = [
+              pkgs.quint
+              pkgs.jq
+            ];
+          }
+          ''
+            ${inFleet}
+            ${fleetTraces "$TMPDIR/first"}
+            ${fleetTraces "$TMPDIR/second"}
+            diff -r $TMPDIR/first/itf $TMPDIR/second/itf
+            count=$(ls $TMPDIR/first/itf | wc -l)
+            [ "$count" -eq $((64 + $(grep -c '^  run [a-zA-Z]*Test' fleet_test.qnt))) ]
+            mkdir -p $out
+            cp $TMPDIR/first/itf/*.itf.json $out/
+            printf 'quint-fleet-traces 1\ncount %s\n' "$count" > $out/manifest.txt
+          '';
+
       checks.quint-fleet-spec =
         pkgs.runCommand "chrysopolis-quint-fleet-spec"
           {
             nativeBuildInputs = [ pkgs.python3 ];
           }
           ''
-            export HOME=$TMPDIR
-            cp -r ${fleet} specs
-            chmod -R u+w specs
-            cd specs/fleet
+            ${inFleet}
             python3 ${../nix/check-quint-spec.py} ${pkgs.lib.getExe pkgs.quint} . \
               fleet.qnt fleet.qnt fleet fleet_test.qnt 10000 100 7
             touch $out
