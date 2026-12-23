@@ -108,21 +108,24 @@ module fleet_test {
     .then(shown(1)).then(shown(0)).then(round(0)).then(round(1))
     .expect(owner(1) == Some(3) and owner(0) == None)
 
-  /// An old tell after its slot was bound again.
+  /// An old tell after its slot was bound again: told twice, the second
+  /// copy late.
   run staleTellTest = bothReady
-    .then(release(1)).then(shown(0)).then(tell(0))
-    .then({
-      val old = Tell({ k: 0, seq: 3, want: Release(1) })
-      receives(0).then(round(0)).then(shown(0))
-        .then(place(3)).then(ready(0))
-        .then(all {
-          net' = net.union(Set(old)),
-          units' = units, admitter' = admitter, kept' = kept, pages' = pages,
-          event' = event, ghost' = ghost,
-        })
-        .then(deliver(old))
-    })
+    .then(release(1)).then(shown(0)).then(hears(0)).then(tell(0))
+    .then(round(0)).then(shown(0))
+    .then(place(3)).then(ready(0))
+    .expect(net.contains(Tell({ k: 0, seq: 3, want: Release(1) })))
+    .then(deliver(Tell({ k: 0, seq: 3, want: Release(1) })))
     .expect(owner(0) == Some(3) and units.get(0).phase == Ready)
+
+  /// A release told twice: the second copy comes once the slot faulted and
+  /// runs again, at the applied number, and changes nothing.
+  run toldTwiceTest = bothReady
+    .then(release(1)).then(hears(0))
+    .then(tell(0))
+    .then(fault(0)).then(advance(0))
+    .then(receives(0))
+    .expect(owner(0) == Some(1) and units.get(0).phase == Ready)
 
   /// A quarantine is blamed once, however often its unit dies, and the
   /// workload is refused until pardoned.
