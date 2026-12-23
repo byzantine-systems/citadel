@@ -23,6 +23,11 @@ internals:
   `{refused, bad_request}`, costs no device read and leaves the port up,
   while a read of a real slot beside it is answered, alone or in one batch
   (the reads sent while the port is suspended, which costs one device read).
+  It holds for both slot reads, `read_slot` and `slot`.
+- P8 (one slot of the snapshot): `slot_request(K)` answers the snapshot's
+  row for `K` with the snapshot's fence, from the same device read as a
+  snapshot sent with it, whatever the slots hold (committed, started,
+  stopped, an identity that no longer seals).
 
 `prop_publish_and_start_commute` is the arrival-order law (B6.12): on a fresh
 slot, publish then start gives the same completions, in the same order, as
@@ -41,6 +46,11 @@ wake mode, and judges the window against the requests themselves.
 | a slot read never checked against the layout (the port crashes) | prop_a_read_outside_the_layout_is_refused (P7) |
 | a refused read still read from the device | prop_a_read_outside_the_layout_is_refused (P7) |
 | the refusals dropped from a batch that also holds a real read | prop_a_read_outside_the_layout_is_refused (P7) |
+| a `slot` read never checked against the layout | prop_a_read_outside_the_layout_is_refused (P7) |
+| a `slot` read left out of the batch | prop_a_slot_read_is_the_snapshots_row (P8, device reads) |
+| a `slot` read answered with the next slot's row | prop_a_slot_read_is_the_snapshots_row (P8) |
+| a `slot` read answered without the fence | prop_a_slot_read_is_the_snapshots_row (P8) |
+| a `slot` read answered without the identity | prop_a_slot_read_is_the_snapshots_row (P8) |
 
 `prop_every_answer_is_reached` is the reachability claim behind those laws.
 """.
@@ -49,6 +59,7 @@ wake mode, and judges the window against the requests themselves.
 -export([prop_port_keeps_its_promises/0, prop_every_answer_is_reached/0]).
 -export([prop_publish_and_start_commute/0]).
 -export([prop_a_read_outside_the_layout_is_refused/0]).
+-export([prop_a_slot_read_is_the_snapshots_row/0]).
 -export([initial_state/0, command/1, precondition/2, next_state/3, postcondition/3]).
 -export([commit/1, start/1, publish/2, ack/1, wake_mode/2, scan/0, read/0, kill_port/0]).
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
@@ -170,7 +181,7 @@ prop_a_read_outside_the_layout_is_refused() ->
                 Before = pool_counting_device:reads(),
                 Answers = lists:zip(Reads, answers(Mode, Port, Reads)),
                 Real = length([R || R <- Reads, real(R)]),
-                Wrong = [{R, A} || {R, A} <- Answers, not answered(real(R), A)],
+                Wrong = [{R, A} || {R, A} <- Answers, not answered(real(R), R, A)],
                 collect(
                     {Mode, real, Real > 0, other, Real < length(Reads)},
                     conjunction([
@@ -216,20 +227,87 @@ slot_read() ->
     frequency([{2, real_read()}, {4, other_read()}]).
 
 real_read() ->
-    ?LET(K, elements(?SLOTS), {read_slot, K}).
+    ?LET({Tag, K}, {read_tag(), elements(?SLOTS)}, {Tag, K}).
 
 other_read() ->
-    frequency([
-        {3, ?LET(K, elements([-1, 3, 4, 16, 70000, 1 bsl 64]), {read_slot, K})},
-        {1, elements([{read_slot, first}, {read_slot, 0.0}, {read_slot, 0, 0}, {read_slot}])}
-    ]).
+    ?LET(
+        Tag,
+        read_tag(),
+        frequency([
+            {3, ?LET(K, elements([-1, 3, 4, 16, 70000, 1 bsl 64]), {Tag, K})},
+            {1, elements([{Tag, first}, {Tag, 0.0}, {Tag, 0, 0}, {Tag}])}
+        ])
+    ).
 
-real({read_slot, K}) -> lists:member(K, ?SLOTS) andalso is_integer(K);
-real(_) -> false.
+read_tag() ->
+    elements([read_slot, slot]).
 
-answered(true, {reply, #{root := _, worker := _}}) -> true;
-answered(false, {reply, {refused, bad_request}}) -> true;
-answered(_, _) -> false.
+real({Tag, K}) when Tag =:= read_slot; Tag =:= slot ->
+    lists:member(K, ?SLOTS) andalso is_integer(K);
+real(_) ->
+    false.
+
+answered(true, {read_slot, _}, {reply, #{root := _, worker := _, want := _}}) -> true;
+answered(true, {slot, _}, {reply, #{root := _, worker := _, identity := _, fence := _}}) -> true;
+answered(false, _Read, {reply, {refused, bad_request}}) -> true;
+answered(_, _, _) -> false.
+
+%% P8: a snapshot and a `slot` read of every slot, in any order, sent while
+%% the port is suspended, so they are one batch. The pool is first put in a
+%% drawn state: some slots committed, some started, one stopped again, one
+%% identity corrupted.
+prop_a_slot_read_is_the_snapshots_row() ->
+    ?FORALL(
+        {Staged, Order},
+        {staging(), shuffled([snapshot | [{slot, K} || K <- ?SLOTS]])},
+        begin
+            Port = counting_setup(),
+            try
+                ok = stage(Staged),
+                Before = pool_counting_device:reads(),
+                Answers = lists:zip(Order, answers(together, Port, Order)),
+                {snapshot, {reply, #{slots := Rows, fence := Fence}}} =
+                    lists:keyfind(snapshot, 1, Answers),
+                Want = [
+                    {{slot, K}, {reply, (maps:remove(slot, Row))#{fence => Fence}}}
+                 || #{slot := K} = Row <- Rows
+                ],
+                Got = lists:sort([A || {{slot, _}, _} = A <- Answers]),
+                Identities = length([K || #{slot := K, identity := #{}} <- Rows]),
+                collect(
+                    {identities, Identities, fenced, Fence =/= none},
+                    conjunction([
+                        {rows, equals(lists:sort(Want), Got)},
+                        {every_slot, equals(length(?SLOTS), length(Got))},
+                        {device_reads, equals(1, pool_counting_device:reads() - Before)}
+                    ])
+                )
+            after
+                counting_teardown()
+            end
+        end
+    ).
+
+staging() ->
+    Slot = oneof([none | ?SLOTS]),
+    {list(elements(?SLOTS)), list(elements(?SLOTS)), Slot, Slot}.
+
+%% Each drawn slot stopped and committed through the port, then started,
+%% then one row stopped again and one identity corrupted: identities, live
+%% rows and a stopped row beside slots never touched.
+stage({Committed, Started, Stopped, Corrupt}) ->
+    Done = [
+        K
+     || K <- lists:usort(Committed), chryso_fake_pool:stop_row(K) =:= ok, commit(K) =:= ok
+    ],
+    _ = [start(K) || K <- lists:usort(Started), lists:member(K, Done)],
+    _ = [chryso_fake_pool:stop_row(K) || K <- [Stopped], K =/= none],
+    %% Only a committed slot has an identity to corrupt.
+    _ = [chryso_fake_pool:corrupt_identity(K) || K <- [Corrupt], lists:member(K, Done)],
+    ok.
+
+shuffled(List) ->
+    ?LET(Keys, vector(length(List), integer()), [X || {_, X} <- lists:sort(lists:zip(Keys, List))]).
 
 %% A request that answers `down` when the port is gone or dies with it.
 ask(Request) ->

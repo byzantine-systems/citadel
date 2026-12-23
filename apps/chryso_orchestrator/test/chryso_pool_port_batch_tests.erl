@@ -9,7 +9,8 @@ behind it, moves slot 1 to a new live generation, and releases:
 - fresh: every queued read shows the change (slot 1's Root row going from
   unset to stopped) made after the held read began,
   so each was answered from an observation taken after it arrived
-- one observation: every queued `read_slot` agrees with the queued snapshot
+- one observation: every queued `read_slot` agrees with the queued snapshot,
+  and every queued `slot` read is that snapshot's row with its fence
 - bounded wait: the command behind the reads is answered with no more pool
   reads than that one batch
 
@@ -28,7 +29,7 @@ whoever started it, so a lost wake-up on a slot started outside the port
 
 -define(LAYOUT, #{classes => [0, 0, 1], child_base => 6}).
 -define(PORT, chryso_pool_port).
--define(QUEUED, 20).
+-define(QUEUED, 24).
 
 batch_test_() ->
     {setup, fun setup/0, fun cleanup/1, fun queued_reads_share_one_fresh_observation/1}.
@@ -89,7 +90,16 @@ queued_reads_share_one_fresh_observation(Port) ->
         end,
     HeldReads = pool_counting_device:reads(),
     %% Every kind of read, and a read of every slot, several times over.
-    Kinds = [snapshot, completions, {read_slot, 0}, {read_slot, 1}, {read_slot, 2}],
+    Kinds = [
+        snapshot,
+        completions,
+        {read_slot, 0},
+        {read_slot, 1},
+        {read_slot, 2},
+        {slot, 0},
+        {slot, 1},
+        {slot, 2}
+    ],
     Reads = [lists:nth(I rem length(Kinds) + 1, Kinds) || I <- lists:seq(1, ?QUEUED)],
     [_ = ask(R) || R <- Reads],
     %% A command behind the reads: it must not jump them, and must wait for
@@ -135,6 +145,23 @@ queued_reads_share_one_fresh_observation(Port) ->
                      || S <- maps:get(slots, Snap)
                     ])
                 ]
+            )},
+        {"one observation: each slot read is the snapshot's row and fence",
+            ?_assertEqual(
+                [],
+                [
+                    K
+                 || {{slot, K}, Answer} <- Queued,
+                    not lists:member(Answer#{slot => K}, [
+                        S#{fence => maps:get(fence, Snap)}
+                     || S <- maps:get(slots, Snap)
+                    ])
+                ]
+            )},
+        {"fresh: every queued slot read of slot 1 sees the row stopped",
+            ?_assertEqual(
+                [stopped],
+                lists:usort([St || {{slot, 1}, #{root := #{state := St}}} <- Queued])
             )},
         {"bounded wait: the command waited for that one batch at most",
             ?_assert(CommandReads =< HeldReads + 1)}
