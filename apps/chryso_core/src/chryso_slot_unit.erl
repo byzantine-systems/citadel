@@ -11,6 +11,8 @@ unit says what the slot is doing (its row). `specs/fleet` names this `take`.
 
 Before its first readable read a unit knows nothing: it publishes no row
 and takes no tell, so its slot stays absent, which is never free (W61).
+After it, a row goes out with the unit's view whenever either changed, the
+view's clock aside, and after every read.
 
 A tell is applied when it takes effect, and is otherwise told again. A
 release or a reclaim told to a unit that owns nothing, whose worker Root
@@ -65,7 +67,8 @@ Laws in `prop_slot_unit`.
     names := none | term(),
     quarantines := non_neg_integer(),
     n := non_neg_integer(),
-    published := none | map(),
+    %% The row and the view less its clock, as last sent.
+    published := none | {map(), map()},
     %% A read came in since the last row went out.
     scanned := boolean(),
     conds := chryso_cond:conds(),
@@ -200,8 +203,9 @@ ready_cond(Life, Now, Conds) ->
     C.
 
 -doc """
-The life's one command, once told, and the row when it changed or a read
-came in since it last went out. No row before the first readable read.
+The life's one command, once told, then `{publish, K, Row, View}` when the
+row or the view less its clock changed, or a read came in since the last
+one. No row before the first readable read.
 """.
 -spec plan(model()) -> {[term()], model()}.
 plan(#{told := Told, life := Life0} = M0) ->
@@ -213,10 +217,12 @@ plan(#{told := Told, life := Life0} = M0) ->
     M = M0#{life := Life},
     #{slot := K, n := N, published := Was, scanned := Scanned, read := Read} = M,
     Row = maps:remove(n, row(M)),
-    case Read andalso (Scanned orelse Row =/= Was) of
+    #{life := Seen} = View = view(M),
+    Shown = {Row, View#{life := maps:remove(now, Seen)}},
+    case Read andalso (Scanned orelse Shown =/= Was) of
         true ->
-            {Commands ++ [{publish, K, Row#{n => N + 1}}], M#{
-                n := N + 1, published := Row, scanned := false
+            {Commands ++ [{publish, K, Row#{n => N + 1}, View}], M#{
+                n := N + 1, published := Shown, scanned := false
             }};
         false ->
             {Commands, M}

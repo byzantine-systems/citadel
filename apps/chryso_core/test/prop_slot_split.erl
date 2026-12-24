@@ -55,6 +55,7 @@ answer and every turn of the protocol.
 | a number read again blamed again | Q1, Q2, S3, Q5, a number left behind |
 | a quarantined row blamed whoever owns it | survives here: a unit owns only what its slot is kept for. `prop_pool_admit` B1 kills it |
 | readings ordered by workload name | survives, as R3 says: rows that do not compete commute |
+| a view published only when the row changes | survives here: the admitter reads rows only. `prop_slot_unit` kills it |
 """.
 -include_lib("proper/include/proper.hrl").
 
@@ -1251,7 +1252,7 @@ unit_input(K, Input, #{units := Units, net := Net, timers := Timers} = W) ->
         ],
         W#{
             units := Units#{K := U},
-            net := Net ++ [{row, K1, R} || {publish, K1, R} <- Effects],
+            net := Net ++ [{row, K1, R} || {publish, K1, R, _View} <- Effects],
             timers := maps:merge(Timers, #{K => {Ref, At} || {arm, Ref, At} <- Effects})
         }
     ).

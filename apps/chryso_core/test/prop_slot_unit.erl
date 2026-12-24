@@ -19,6 +19,9 @@ quarantines a stopping slot (S48).
 - **Rows** once read, every read is answered by one row, the last effect,
   numbered one above the last; a row goes out when it changed and at no
   other time, and planning twice plans once.
+- **Views** a row carries the unit's view as that plan left it, and also
+  goes out when the view less its clock changed, so a tick that fires no
+  timer publishes nothing.
 - **Late or early** after its first read, told before or after a run of
   reads, the unit settles in the same phase with the same owner.
 
@@ -34,6 +37,9 @@ quarantines a stopping slot (S48).
 | the quarantine number kept across a new binding | prop_a_unit_is_its_life_behind_a_gate |
 | `free` applied in any phase | prop_a_unit_is_its_life_behind_a_gate |
 | a hang report admitted at any generation | prop_a_unit_is_its_life_behind_a_gate |
+| a view published only when the row changes | prop_a_unit_is_its_life_behind_a_gate |
+| the view taken before the life's plan | prop_a_unit_is_its_life_behind_a_gate |
+| the clock left in the view compared | prop_a_unit_is_its_life_behind_a_gate |
 """.
 -include_lib("proper/include/proper.hrl").
 
@@ -206,8 +212,8 @@ prop_told_late_or_early() ->
         end
     ).
 
-%% One batch from the run's own seed meets every row of the tell table and
-%% every phase.
+%% One batch from the run's own seed meets every row of the tell table, every
+%% phase, a row sent for its view alone, and a tick with and without one.
 prop_every_tell_is_reached() ->
     numtests(
         1,
@@ -218,7 +224,8 @@ prop_every_tell_is_reached() ->
                 Seen = lists:usort(
                     lists:append([maps:get(seen, run(start(R), A)) || {R, A} <- Cases])
                 ),
-                Missing = (?TELLS ++ [{phase, P} || P <- ?PHASES]) -- Seen,
+                Views = [view_only, quiet_tick, loud_tick],
+                Missing = (?TELLS ++ Views ++ [{phase, P} || P <- ?PHASES]) -- Seen,
                 ?WHENFAIL(io:format("missing ~0p~n", [Missing]), Missing =:= [])
             end
         )
@@ -385,22 +392,25 @@ input(Input, #{unit := U0, ref := R0, n := N0, effects := Before, seen := Seen} 
     {_Wake, Effects, U} = chryso_reconciler:step(chryso_slot_unit, Input, U0),
     {Class, Wanted, R1} = ref(Input, R0),
     Content = ref_row(R1),
-    Due =
-        maps:get(read, R1) andalso
-            (element(1, Input) =:= observed orelse Content =/= maps:get(published, R1)),
+    Shown = {Content, still(ref_view(R1))},
+    Read = element(1, Input) =:= observed,
+    Due = maps:get(read, R1) andalso (Read orelse Shown =/= maps:get(published, R1)),
     R =
         case Due of
-            true -> R1#{published := Content};
+            true -> R1#{published := Shown};
             false -> R1
         end,
     Life = maps:get(life, R),
+    Why =
+        case {Input, Due, maps:get(published, R1)} of
+            {{tick, _}, false, _} -> [quiet_tick || maps:get(read, R1)];
+            {{tick, _}, true, _} -> [loud_tick];
+            {_, true, {Content, _}} when not Read -> [view_only];
+            _ -> []
+        end,
     Checks = [
         {commands, [E || E <- Effects, element(1, E) =/= publish], Wanted},
-        {view, chryso_slot_unit:view(U), #{
-            life => chryso_slot_life:view(Life),
-            told => maps:get(told, R),
-            applied => maps:get(applied, R)
-        }},
+        {view, chryso_slot_unit:view(U), ref_view(R)},
         {row, maps:with(maps:keys(Content), chryso_slot_unit:row(U)), Content},
         {rows, rows(Effects, N0, U), Due},
         {again, chryso_slot_unit:plan(U), {[], U}},
@@ -409,20 +419,21 @@ input(Input, #{unit := U0, ref := R0, n := N0, effects := Before, seen := Seen} 
     S#{
         unit := U,
         ref := R,
-        n := N0 + length([x || {publish, _, _} <- Effects]),
+        n := N0 + length([x || {publish, _, _, _} <- Effects]),
         effects := Before ++ Effects,
         wrong := [{Input, What, Got, Want} || {What, Got, Want} <- Checks, Got =/= Want],
-        seen := [Class, {phase, chryso_slot_life:phase(Life)} | Seen]
+        seen := Why ++ [Class, {phase, chryso_slot_life:phase(Life)} | Seen]
     }.
 
-%% Whether one row went out, last, current and numbered next.
+%% Whether one row went out, last, current, numbered next, with the view.
 rows(Effects, N0, U) ->
     Row = chryso_slot_unit:row(U),
+    View = chryso_slot_unit:view(U),
     N1 = N0 + 1,
-    case [P || {publish, _, _} = P <- Effects] of
+    case [P || P <- Effects, element(1, P) =:= publish] of
         [] ->
             maps:get(n, Row) =/= N0;
-        [{publish, ?K, #{n := N1} = Row} = P] ->
+        [{publish, ?K, #{n := N1} = Row, View} = P] ->
             lists:last(Effects) =:= P;
         Other ->
             {bad, Other}
@@ -541,6 +552,13 @@ planned(Class, #{told := true, life := L0} = R) ->
     {Class, Effects, R#{life := L}};
 planned(Class, R) ->
     {Class, [], R}.
+
+ref_view(#{life := L, told := Told, applied := Applied}) ->
+    #{life => chryso_slot_life:view(L), told => Told, applied => Applied}.
+
+%% The view less the clock every tick moves.
+still(#{life := Life} = View) ->
+    View#{life := maps:remove(now, Life)}.
 
 ref_row(#{life := L, told := Told, applied := Applied, names := Names, quarantines := Q}) ->
     #{
