@@ -27,12 +27,16 @@ showed besides (a crash it reports).
 
 -doc """
 An effect the model planned, other than `{arm, Ref, At}`: a request to send
-under `Ref`, or `ok` when the effect only informs (it is logged). `Deadlines`
-maps each reference armed in the same plan to its absolute monotonic
-millisecond.
+under `Ref`; a message to cast, with no answer and no deadline; a value to
+keep across a restart, written before the plan's next effect; or `ok` when
+the effect only informs (it is logged). `Deadlines` maps each reference
+armed in the same plan to its absolute monotonic millisecond.
 """.
 -callback perform(Effect :: term(), Deadlines :: #{term() => integer()}, Params :: term()) ->
-    {request, Ref :: term(), {gen_server:server_ref(), term()}} | ok.
+    {request, Ref :: term(), {gen_server:server_ref(), term()}}
+    | {notify, gen_server:server_ref(), term()}
+    | {keep, term()}
+    | ok.
 
 -doc """
 The inputs a request's answer feeds: none when the answer is not an outcome
@@ -52,7 +56,8 @@ for the send accounting, or `none`.
 
 -doc """
 Fold an admitted intent and its reply into what is kept across a restart
-(`none` before the first).
+(`none` before the first). An adapter that keeps through a keep effect
+returns `Kept` unchanged.
 """.
 -callback remember(Intent :: term(), Reply :: term(), Kept :: term()) -> term().
 

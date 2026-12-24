@@ -18,6 +18,12 @@ recorded in a `chryso_decisions` log before their effects are performed:
 | a command's answer that is an outcome | the adapter's inputs for it (`{reply, Ref, Result, Mark}` for most) |
 | named timeout `{deadline, Ref}` | the adapter's inputs for it (`{deadline, Ref, Mark}` for most) |
 | call `{intent, I}` | `{tick, Now}`, then the events `Mod:admit/2` returns for the model after that tick |
+| cast `{event, E}` | `{tick, Now}`, `E` |
+
+An effect is performed as its adapter says: a request (sent under its mark,
+counted in `decided`), a notify (one cast, no mark, no deadline, not
+counted), a keep (written to `intent_key` before the next effect of the
+plan), or nothing.
 
 Reads are numbered in the order the engine requests them, and each command
 carries its mark, the number of reads requested when it was sent, back with
@@ -26,9 +32,9 @@ read is removed from the request collection, so its late reply is a stray
 message, logged and dropped, and never reaches the model.
 
 The next read is due at the earlier of `resync_ms` after the last one and
-the time the model's wake names (`chryso_wake:next/1`). An admitted intent
-is folded into a `persistent_term` record by the adapter, written only by
-an `intent` call, and fed again when the engine restarts. Time is
+the time the model's wake names (`chryso_wake:next/1`). What is kept is one
+`persistent_term` record, written by an `intent` call (the adapter's fold)
+and by a keep effect, and fed again when the engine restarts. Time is
 milliseconds since the engine started.
 """.
 -behaviour(gen_statem).
@@ -36,7 +42,7 @@ milliseconds since the engine started.
 -include_lib("kernel/include/logger.hrl").
 
 -export([start_link/2, report/2, model/2, ask/3, decisions/2, replay/2, audit/2, snapshot/2]).
--export([scan/2, intent/3]).
+-export([scan/2, intent/3, event/2]).
 -export([callback_mode/0, init/1, handle_event/4]).
 -export_type([spec/0, snapshot/0]).
 
@@ -168,6 +174,11 @@ scan(Name, Timeout) ->
 intent(Name, Intent, Timeout) ->
     gen_statem:call(Name, {intent, Intent}, Timeout).
 
+-doc "Feed one event, after a tick: a cast, so nothing says it arrived.".
+-spec event(Name :: gen_statem:server_ref(), Event :: term()) -> ok.
+event(Name, Event) ->
+    gen_statem:cast(Name, {event, Event}).
+
 %% --- callbacks --------------------------------------------------------------------
 
 -doc false.
@@ -240,6 +251,9 @@ handle_event(info, Msg, _Phase, #{requests := Requests} = Data) ->
     end;
 handle_event({call, From}, Call, _Phase, Data) ->
     call(Call, From, Data);
+handle_event(cast, {event, Event}, _Phase, Data) ->
+    {Data1, Actions} = feed([{tick, now(Data)}, Event], Data),
+    settle(Data1, Actions);
 handle_event(Type, Content, _Phase, _Data) ->
     ?LOG_WARNING(#{what => unexpected, type => Type, content => Content}, ?META),
     keep_state_and_data.
@@ -401,6 +415,12 @@ perform(Effects, #{origin := Origin, spec := Spec} = Data) ->
                 case Adapter:perform(Effect, Deadlines, AP) of
                     {request, Ref, {Server, Request}} ->
                         {send(Ref, Server, Request, Effect, D), Acc};
+                    {notify, Server, Msg} ->
+                        ok = gen_server:cast(Server, Msg),
+                        {D, Acc};
+                    {keep, Value} ->
+                        ok = keep(maps:get(intent_key, Spec), Value),
+                        {D, Acc};
                     ok ->
                         {D, Acc}
                 end
