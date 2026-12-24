@@ -17,6 +17,7 @@ slot index is below 63 (`slot()`), and any other raises.
 """.
 
 -export([live_child/2, slot_spec/2, operator_spec/1, fleet_spec/1, name/1, tree/1, slots/1]).
+-export([unit_spec/3, admit_spec/1, life/1]).
 -export([status/0, describe/1, want/3, revive/1, deployed/2]).
 -export([assign/2, release/1, reclaim/1, pardon/1, fleet/0, fleet_replay/0, ready_routes/1]).
 -export_type([config/0, fleet_config/0, slot/0]).
@@ -148,13 +149,7 @@ fleet_spec(#{layout := #{classes := Classes, child_base := Base}} = Config) ->
         mod => chryso_slot_fleet,
         params => #{
             classes => Classes,
-            life => #{
-                start_deadline_ms => maps:get(start_deadline_ms, Config),
-                drain_deadline_ms => maps:get(drain_deadline_ms, Config),
-                settle_deadline_ms => maps:get(settle_deadline_ms, Config),
-                command_ms => ?COMMAND_MS,
-                backoff => maps:get(backoff, Config)
-            },
+            life => life_config(Config),
             budgets => maps:get(disruption, Config),
             poison_budget => maps:get(poison_budget, Config)
         },
@@ -164,6 +159,56 @@ fleet_spec(#{layout := #{classes := Classes, child_base := Base}} = Config) ->
         read_deadline_ms => ?READ_DEADLINE_MS,
         ring => ?RING,
         intent_key => none
+    }.
+
+-doc """
+The engine spec of slot `K`'s lifecycle (`chryso_slot_unit`), registered as
+`life(K)`. `Inc` numbers this incarnation: a restarted lifecycle takes a
+higher one, so its rows outrank the dead one's.
+""".
+-spec unit_spec(Config :: fleet_config(), K :: slot(), Inc :: non_neg_integer()) ->
+    chryso_controller:spec().
+unit_spec(#{layout := #{classes := Classes, child_base := Base}} = Config, K, Inc) ->
+    #{
+        mod => chryso_slot_unit,
+        params => #{slot => K, inc => Inc, life => life_config(Config)},
+        adapter => chryso_slot_unit_adapter,
+        adapter_params => #{slot => K, class => lists:nth(K + 1, Classes), child_base => Base},
+        resync_ms => maps:get(resync_ms, Config),
+        read_deadline_ms => ?READ_DEADLINE_MS,
+        ring => ?RING,
+        intent_key => none
+    }.
+
+-doc """
+The engine spec of the pool's admitter (`chryso_pool_admit`). Its table is
+kept under this module's `table` key, so an admitter restart recalls it.
+""".
+-spec admit_spec(Config :: fleet_config()) -> chryso_controller:spec().
+admit_spec(#{layout := #{classes := Classes}} = Config) ->
+    #{
+        mod => chryso_pool_admit,
+        params => #{
+            classes => Classes,
+            budgets => maps:get(disruption, Config),
+            poison_budget => maps:get(poison_budget, Config)
+        },
+        adapter => chryso_pool_admit_adapter,
+        adapter_params => #{},
+        resync_ms => maps:get(resync_ms, Config),
+        read_deadline_ms => ?READ_DEADLINE_MS,
+        ring => ?RING,
+        intent_key => {?MODULE, table}
+    }.
+
+-spec life_config(fleet_config()) -> chryso_slot_life:config().
+life_config(Config) ->
+    #{
+        start_deadline_ms => maps:get(start_deadline_ms, Config),
+        drain_deadline_ms => maps:get(drain_deadline_ms, Config),
+        settle_deadline_ms => maps:get(settle_deadline_ms, Config),
+        command_ms => ?COMMAND_MS,
+        backoff => maps:get(backoff, Config)
     }.
 
 -doc """
@@ -241,6 +286,11 @@ name(K) ->
 -spec tree(K :: slot()) -> atom().
 tree(K) ->
     named(<<"chryso_slot_tree_">>, K).
+
+-doc "The registered name of slot `K`'s lifecycle (`chryso_slot_unit` on the engine).".
+-spec life(K :: slot()) -> atom().
+life(K) ->
+    named(<<"chryso_slot_life_">>, K).
 
 -spec named(binary(), slot()) -> atom().
 named(Prefix, K) when is_integer(K), K >= 0, K < ?SLOT_LIMIT ->
