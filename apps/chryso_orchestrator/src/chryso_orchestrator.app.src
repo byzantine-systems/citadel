@@ -54,6 +54,7 @@
         chryso_slot_adapter,
         chryso_slot_fleet_adapter,
         chryso_slot_keeper,
+        chryso_slot_status,
         chryso_slot_tree,
         chryso_slot_tree_sup,
         chryso_slots
