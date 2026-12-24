@@ -21,6 +21,9 @@ row shows that number applied. The row is the acknowledgement.
 - **R2**: a row read twice, or an older one, changes nothing.
 - **Absent is not free**: a reading holds every row there is, and a slot it
   leaves out has no phase.
+- **Blamed its own**: a tally rises only on a row whose unit is quarantined
+  owning that workload, so a number a unit kept after letting go is never
+  the next workload's.
 
 The poison tally and the blamed numbers die with the admitter, so a restart
 pardons. Laws in `prop_slot_split` and `prop_fleet_quint`.
@@ -179,8 +182,8 @@ observe(#{rows := Reading}, #{classes := Classes, rows := Rows0} = M) when is_ma
 observe(_Unreadable, M) ->
     M.
 
-%% A newer row: blame its quarantine once, then settle the entry it
-%% acknowledges. A slot with no entry adopts what its identity names.
+%% A newer row: blame its quarantine once, on its owner, then settle the
+%% entry it acknowledges. A slot with no entry adopts what its identity names.
 read(K, #{inc := Inc, n := N, quarantines := Q} = Row, #{rows := Rows} = M) ->
     case Rows of
         #{K := #{inc := Inc0, n := N0}} when {Inc, N} =< {Inc0, N0} ->
@@ -188,11 +191,7 @@ read(K, #{inc := Inc, n := N, quarantines := Q} = Row, #{rows := Rows} = M) ->
         #{} ->
             #{table := Table, blamed := Blamed, poison := Poison} = M,
             Was = maps:get(K, Blamed, 0),
-            Poison1 =
-                case workload(maps:get(K, Table, none)) of
-                    W when W =/= none, Q > Was -> Poison#{W => maps:get(W, Poison, 0) + 1};
-                    _ -> Poison
-                end,
+            Poison1 = blame(workload(maps:get(K, Table, none)), Q > Was, Row, Poison),
             Entry =
                 case Table of
                     #{K := E} -> settled(E, Row);
@@ -207,6 +206,13 @@ read(K, #{inc := Inc, n := N, quarantines := Q} = Row, #{rows := Rows} = M) ->
     end;
 read(_K, _Malformed, M) ->
     M.
+
+%% A new number is blamed on the workload its unit owns quarantined. One
+%% left on a unit that let go is nobody's.
+blame(W, true, #{phase := quarantined, owner := W}, Poison) when W =/= none ->
+    Poison#{W => maps:get(W, Poison, 0) + 1};
+blame(_W, _New, _Row, Poison) ->
+    Poison.
 
 %% What an applied entry has become. The number stays.
 settled({Seq, _Want}, #{phase := gone}) ->

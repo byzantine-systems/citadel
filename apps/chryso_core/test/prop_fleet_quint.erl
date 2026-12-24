@@ -37,19 +37,21 @@ applied after a unit crash, a recalled table, an adoption after a reset, a
 blamed quarantine and an owner taken before its release must be reached.
 
 Planted defects, `specs/fleet/plants.json` restated on a copy of `apps/`
-(traces of 83 that diverged):
+(traces of 84 that diverged):
 
 | Defect | Diverged | First |
 |---|---|---|
-| the table not kept ahead of a tell | 80 | what is kept |
-| a quarantined slot left unassigned | 52 | a unit |
+| the table not kept ahead of a tell | 81 | what is kept |
+| a quarantined slot left unassigned | 53 | a unit |
 | an unapplied release counted as its row's phase | 4 | a reply |
 | poisoned only above the budget | 1 | a reply |
 | adoption without looking at the table | 11 | a tell not due in the spec |
 | a unit planning before it is told | 42 | a command before told |
 | a tell at the applied number taken again | 1 | a stale tell that changed its unit |
+| a new number blamed on whatever the slot is kept for | 2 | the tally |
 
-The last one survived until `toldTwiceTest` joined the corpus (W65).
+The seventh survived until `toldTwiceTest` joined the corpus (W65). The
+eighth is W62's: `blameStaysTest` and one walk.
 """.
 -include_lib("proper/include/proper.hrl").
 -include_lib("kernel/include/logger.hrl").

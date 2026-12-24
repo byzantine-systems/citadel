@@ -18,7 +18,8 @@ quarantines a stopping slot or completes the drain of a quarantined one
   only what its slot is kept for, the budget holds counting unapplied
   releases, an adoption names what no other unit owns, a stale tell changes
   nothing, the table is kept before any tell, a poisoned workload is not
-  placed, and no more quarantines are blamed than Root made.
+  placed, no more quarantines are blamed than Root made, and each on the
+  workload a quarantined row owns.
 - **Q3** an assign goes to the lowest slot of its class the reading shows free.
 - **Q4** a unit sends no command before it is told.
 - **Q5** a tell goes only to a unit whose row has not applied its entry.
@@ -28,7 +29,7 @@ quarantines a stopping slot or completes the drain of a quarantined one
 - **R2** a reading taken twice is taken once.
 - **R3** rows of two slots commute unless they compete for a workload (W60).
 
-Ten interleavings are built step by step, each with the state it must pass
+Eleven interleavings are built step by step, each with the state it must pass
 through. `prop_every_class_is_reached` holds the random schedules to every
 answer and every turn of the protocol.
 
@@ -50,6 +51,9 @@ answer and every turn of the protocol.
 | a unit that takes a tell below its applied number | a stale tell after a new binding |
 | a tell at the applied number taken again | a release told twice drains once |
 | a life that adopts only names below `c` | N1, and Q1 through the table |
+| a new number blamed on whatever the slot is kept for | a number left behind, Q2 |
+| a number read again blamed again | Q1, Q2, S3, Q5, a number left behind |
+| a quarantined row blamed whoever owns it | survives here: a unit owns only what its slot is kept for. `prop_pool_admit` B1 kills it |
 | readings ordered by workload name | survives, as R3 says: rows that do not compete commute |
 """.
 -include_lib("proper/include/proper.hrl").
@@ -73,7 +77,8 @@ answer and every turn of the protocol.
     prop_a_stale_tell_after_a_new_binding/0,
     prop_a_release_told_twice_drains_once/0,
     prop_settling_races_adoption/0,
-    prop_a_gone_slot_frees_its_workload/0
+    prop_a_gone_slot_frees_its_workload/0,
+    prop_a_number_left_behind_is_nobodys/0
 ]).
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
 
@@ -675,6 +680,40 @@ prop_a_gone_slot_frees_its_workload() ->
         end
     ).
 
+%% A unit that let go keeps its quarantine's number (W62). A restarted
+%% admitter reads it under the next workload's entry and blames nobody.
+prop_a_number_left_behind_is_nobodys() ->
+    ?FORALL(
+        {X, Looks},
+        {elements(?WORKLOADS), range(0, 2)},
+        begin
+            Y = rename(X),
+            W0 = booted({unlimited, 1}, lists:duplicate(4, {unset, 0, none})),
+            W1 = settle(ask({assign, X, 0}, W0)),
+            W2 = settle(run(W1, [{quarantine, 0}, {look, 0}])),
+            W3 = settle(ask({reclaim, 0}, W2)),
+            W4 = run(ask({assign, Y, 0}, W3), lists:duplicate(Looks, {look, 0})),
+            W5 = run(W4, [{deliver, M} || {row, _, _} = M <- maps:get(net, W4)]),
+            #{0 := Row} = maps:get(status, W5),
+            W6 = step(read, step(crash_a, W5)),
+            W7 = settle(W6),
+            W8 = ask({assign, Y, 0}, settle(ask({release, Y}, W7))),
+            ?WHENFAIL(
+                io:format("~0p ~0p ~0p~n", [Row, tally(W6), reply(W8)]),
+                tally(W2) =:= #{X => 1} andalso
+                    reply(W4) =:= {ok, {assigned, 0}} andalso
+                    %% Reached: let go with the number, kept for Y, not yet told.
+                    maps:with([phase, owner], Row) =:= #{phase => unassigned, owner => none} andalso
+                    maps:get(quarantines, Row) > 0 andalso
+                    workload(maps:get(0, maps:get(kept, W5))) =:= Y andalso
+                    maps:get(applied, Row) < element(1, maps:get(0, maps:get(kept, W5))) andalso
+                    tally(W6) =:= #{} andalso
+                    owners(W7) =:= #{0 => Y} andalso
+                    reply(W8) =:= {ok, {assigned, 0}} andalso clean(W8)
+            )
+        end
+    ).
+
 %% --- generators -------------------------------------------------------------------
 
 settings() ->
@@ -922,6 +961,8 @@ reply(#{replies := [{_Intent, Reply} | _]}) -> Reply.
 
 clean(#{wrong := Wrong}) -> Wrong =:= [].
 
+tally(#{admitter := A}) -> chryso_pool_admit:tally(A).
+
 owners(#{units := Units}) ->
     #{K => owner(U) || K := U <- Units, owner(U) =/= none}.
 
@@ -993,8 +1034,15 @@ move(read, #{status := Status, kept := Before, units := Units, admitter := A0} =
     Adopted = [{K, X} || K := {1, {bound, X}} <- After, not is_map_key(K, Before)],
     Twice = [{K, X, J} || {K, X} <- Adopted, J := U <- Units, J =/= K, owner(U) =:= X],
     Blamed = chryso_pool_admit:tally(A) =/= chryso_pool_admit:tally(A0),
+    Was = chryso_pool_admit:tally(A0),
+    Unearned = [
+        X
+     || X := N <- chryso_pool_admit:tally(A),
+        N > maps:get(X, Was, 0),
+        [] =:= [K || K := #{phase := quarantined, owner := O} <- Status, O =:= X]
+    ],
     check(
-        [{{adopted_twice, Twice}, Twice =:= []}],
+        [{{adopted_twice, Twice}, Twice =:= []}, {{blamed_another, Unearned}, Unearned =:= []}],
         seen([adopted || Adopted =/= []] ++ [blamed || Blamed], W)
     );
 move({look, K}, #{slots := Slots, seq := Seq} = W) ->

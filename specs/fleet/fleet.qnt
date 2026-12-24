@@ -26,6 +26,7 @@
  * | adopted_once           | prop_slot_split Q2                              |
  * | no_command_before_told | prop_slot_split Q4                              |
  * | stale_tell_ignored     | prop_slot_split Q2                              |
+ * | blamed_its_own         | prop_pool_admit B1, prop_slot_split Q2          |
  *
  * Left out on purpose: slot classes, time, backoff (a slot backing off reads
  * Starting), `gone`, the request path (specs/pool) and a reclaim by anyone
@@ -126,6 +127,7 @@ module fleet {
     commands: Slot -> int,
     took: Slot -> List[int],
     adopted_twice: bool,
+    misblamed: bool,
     hits: Workload -> int,
     placed_hits: int,
     retold: bool,
@@ -251,9 +253,10 @@ module fleet {
   pure def lowest(ks: Set[Slot]): Slot =
     ks.fold(1000, (acc, k) => if (k < acc) k else acc)
 
-  /// A new row: blame its quarantine on the slot's workload once, then settle
-  /// the entry it acknowledges. A slot with no entry adopts the workload its
-  /// identity names, unless another slot has it.
+  /// A new row: blame its quarantine once, on the workload its unit owns
+  /// quarantined, then settle the entry it acknowledges. A number left on a
+  /// unit that let go is nobody's. A slot with no entry adopts the workload
+  /// its identity names, unless another slot has it.
   pure def receive(a: Admitter, kept: Slot -> Option[Entry], k: Slot, row: Row): Admitter = {
     val t = table_of(a, kept)
     val blamed = match a.rows.get(k) {
@@ -261,7 +264,10 @@ module fleet {
       | None => 0
     }
     val poison = match workload(t.get(k)) {
-      | Some(w) => if (row.quarantines > blamed) a.poison.setBy(w, n => n + 1) else a.poison
+      | Some(w) =>
+          if (row.quarantines > blamed and row.phase == Quarantined and row.owner == Some(w))
+            a.poison.setBy(w, n => n + 1)
+          else a.poison
       | None => a.poison
     }
     val entry = match t.get(k) {
@@ -384,6 +390,7 @@ module fleet {
     commands: SLOTS.mapBy(_ => 0),
     took: SLOTS.mapBy(_ => List()),
     adopted_twice: false,
+    misblamed: false,
     hits: WORKLOADS.mapBy(_ => 0),
     placed_hits: 0,
     retold: false,
@@ -518,10 +525,18 @@ module fleet {
     val adopts = table_of(s.admitter, ks).get(k) == None
     val w = workload(a.learned.get(k))
     val held = SLOTS.exists(j => j != k and s.units.get(j).owner == w)
+    val wronged = WORKLOADS.exists(x => and {
+      a.poison.get(x) > s.admitter.poison.get(x),
+      not(row.phase == Quarantined and row.owner == Some(x)),
+    })
     {
       ...s,
       admitter: a,
-      ghost: { ...s.ghost, adopted_twice: s.ghost.adopted_twice or (adopts and w != None and held) },
+      ghost: {
+        ...s.ghost,
+        adopted_twice: s.ghost.adopted_twice or (adopts and w != None and held),
+        misblamed: s.ghost.misblamed or wronged,
+      },
     }
   }
 
@@ -667,6 +682,7 @@ module fleet {
       ...QUIET,
       crashes: ghost.crashes + 1,
       placed_hits: ghost.placed_hits,
+      misblamed: ghost.misblamed,
       reclaimed: ghost.reclaimed,
       retold: ghost.retold,
       readopted: true,
@@ -757,6 +773,11 @@ module fleet {
     l.indices().forall(i => i == 0 or l.nth(i - 1) < l.nth(i))
   })
 
+  /// A tally rises only on a row whose unit is quarantined owning that
+  /// workload, so a number a unit kept after letting go is never the next
+  /// workload's.
+  val blamed_its_own: bool = not(ghost.misblamed)
+
   val safety: bool = and {
     one_slot_per_workload,
     units_follow_table,
@@ -765,6 +786,7 @@ module fleet {
     adopted_once,
     no_command_before_told,
     stale_tell_ignored,
+    blamed_its_own,
   }
 
   // ---- witnesses ------------------------------------------------------------

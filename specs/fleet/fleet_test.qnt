@@ -139,6 +139,20 @@ module fleet_test {
     .then(pardon(1))
     .then(place(1)).expect(replied_with(Assigned(0)))
 
+  /// A unit that let go keeps its quarantine's number. A restarted admitter
+  /// reads it under the next workload's entry and blames nobody.
+  run blameStaysTest = bothFree
+    .then(place(1)).then(ready(0))
+    .then(quarantine(0)).then(shown(0))
+    .expect(admitter.poison.get(1) == 1)
+    .then(reclaim(0)).then(hears(0)).then(shown(0))
+    .then(place(2)).expect(replied_with(Assigned(0)))
+    .then(crash_a)
+    .then(shown(0))
+    .expect(units.get(0).quarantines == 1 and admitter.poison.get(2) == 0)
+    .then(ready(0))
+    .expect(owner(0) == Some(2) and not(ghost.misblamed))
+
   /// A reset leaves the pages, and the identity gives the workload back.
   run adoptedTest = bothReady
     .then(reset)

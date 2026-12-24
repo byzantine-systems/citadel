@@ -1,6 +1,7 @@
 -module(prop_pool_admit).
 -moduledoc """
-`chryso_pool_admit:decide/2` against `chryso_slot_fleet:admit/2` (law S1).
+`chryso_pool_admit:decide/2` against `chryso_slot_fleet:admit/2` (law S1),
+and what its table blames from the rows it reads (law B1).
 
 A run drives a fleet of four slots (classes 0, 0, 1, 1) through a simulated
 Root: slots adopted at the first snapshot, intents, commands answered,
@@ -12,8 +13,17 @@ poison tally is this suite's own count of the quarantines it saw, never the
 fleet's. The fleet is the oracle, so a defect in it shows in
 `prop_slot_fleet`, not here.
 
+- **B1** over any kept table and any readings, a workload's tally rises by
+  the rows that show a unit quarantined owning it, on a slot kept for it, at
+  a number above every one that slot showed (`specs/fleet`'s
+  `blamed_its_own`, W62). The rows are arbitrary, not only those units send.
+
 | Planted defect | Caught by |
 |---|---|
+| a new number blamed on whatever the slot is kept for | prop_a_blame_is_its_rows_owner |
+| a quarantined row blamed whoever owns it | prop_a_blame_is_its_rows_owner |
+| a number read again blamed again | prop_a_blame_is_its_rows_owner |
+| a quarantined row's new number never blamed | prop_a_blame_is_its_rows_owner |
 | only draining slots counted as disrupting | prop_the_summary_suffices |
 | the highest free slot taken | prop_the_summary_suffices |
 | the poison tally never read | prop_the_summary_suffices |
@@ -26,7 +36,8 @@ fleet's. The fleet is the oracle, so a defect in it shows in
 -export([
     prop_the_summary_suffices/0,
     prop_every_answer_is_reached/0,
-    prop_an_unknown_slot_is_left_alone/0
+    prop_an_unknown_slot_is_left_alone/0,
+    prop_a_blame_is_its_rows_owner/0
 ]).
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
 
@@ -105,6 +116,68 @@ prop_an_unknown_slot_is_left_alone() ->
         end
     ).
 
+%% B1, from scratch: the suite keeps its own highest number per slot and
+%% reads the table before each reading.
+prop_a_blame_is_its_rows_owner() ->
+    numtests(
+        500,
+        ?FORALL(
+            {Kept, Readings},
+            {kept(), readings()},
+            begin
+                {ok, A0} = chryso_pool_admit:init(#{
+                    classes => maps:values(?CLASSES),
+                    budgets => [#{limit => unlimited, window => always}],
+                    poison_budget => infinity
+                }),
+                {Wrong, Classes, _, _} = lists:foldl(
+                    fun blames/2, {[], [], #{}, admitter_step({recalled, Kept}, A0)}, Readings
+                ),
+                ?WHENFAIL(
+                    io:format("~0p~n", [Wrong]),
+                    aggregate(lists:usort(Classes), Wrong =:= [])
+                )
+            end
+        )
+    ).
+
+blames(Reading, {Wrong, Classes, Seen, A0}) ->
+    Table = chryso_pool_admit:table(A0),
+    A = admitter_step({observed, #{rows => Reading}}, A0),
+    New = #{K => Row || K := #{quarantines := Q} = Row <- Reading, Q > maps:get(K, Seen, 0)},
+    Earned = lists:foldl(
+        fun(X, Acc) -> Acc#{X => maps:get(X, Acc, 0) + 1} end,
+        #{},
+        [
+            X
+         || K := #{phase := quarantined, owner := X} <- New,
+            X =/= none,
+            #{K := {_, {_, X1}}} <- [Table],
+            X1 =:= X
+        ]
+    ),
+    Was = chryso_pool_admit:tally(A0),
+    Rose =
+        #{
+            X => N - maps:get(X, Was, 0)
+         || X := N <- chryso_pool_admit:tally(A), N > maps:get(X, Was, 0)
+        },
+    {
+        Wrong ++ [{Reading, Table, Rose, Earned} || Rose =/= Earned],
+        [blame_class(maps:get(K, Table, none), Row) || _ := #{slot := K} = Row <- New] ++ Classes,
+        maps:merge(Seen, #{K => Q || K := #{quarantines := Q} <- New}),
+        A
+    }.
+
+blame_class({_, {_, X}}, #{phase := quarantined, owner := X}) -> its_owner;
+blame_class({_, {_, _}}, #{phase := quarantined}) -> another_owner;
+blame_class({_, {_, _}}, #{}) -> not_quarantined;
+blame_class(_, #{}) -> no_workload_kept.
+
+admitter_step(Input, A0) ->
+    {_Wake, _Effects, A} = chryso_reconciler:step(chryso_pool_admit, Input, A0),
+    A.
+
 slot_of({bind, K, W}) -> {K, W};
 slot_of({release, K, W}) -> {K, W};
 slot_of({reclaim, K}) -> {K, none};
@@ -130,6 +203,52 @@ rows() ->
         ])
      || _ <- ?SLOTS
     ].
+
+kept() ->
+    ?LET(
+        Entries,
+        [oneof([none, {range(1, 3), want()}]) || _ <- ?SLOTS],
+        #{K => E || {K, E} <- lists:zip(?SLOTS, Entries), E =/= none}
+    ).
+
+want() ->
+    oneof([free | [{Kind, X} || Kind <- [bound, release, reclaim], X <- ?WORKLOADS]]).
+
+%% Each reading newer than the last, of any slots, each row of any shape.
+readings() ->
+    ?LET(
+        Rounds,
+        list([oneof([none, unit_row()]) || _ <- ?SLOTS]),
+        [
+            #{K => R#{slot => K, n => N} || {K, R} <- lists:zip(?SLOTS, Rows), R =/= none}
+         || {N, Rows} <- lists:enumerate(Rounds)
+        ]
+    ).
+
+unit_row() ->
+    ?LET(
+        {Phase, Owner, Names, Applied, Q},
+        {
+            frequency([
+                {3, quarantined}
+                | [{1, P} || P <- [unassigned, starting, backoff, ready, draining, stopping]]
+            ]),
+            oneof([none | ?WORKLOADS]),
+            oneof([none | ?WORKLOADS]),
+            range(0, 3),
+            range(0, 4)
+        },
+        #{
+            inc => 1,
+            told => true,
+            applied => Applied,
+            phase => Phase,
+            owner => Owner,
+            gen => 1,
+            names => Names,
+            quarantines => Q
+        }
+    ).
 
 %% Long runs, since a slot takes four answers from an assign to ready.
 actions() ->

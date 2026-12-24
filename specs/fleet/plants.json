@@ -26,5 +26,9 @@
   "stale_tell_ignored": {
     "from": "if (seq <= u.applied) u",
     "to": "if (seq < u.applied) u"
+  },
+  "blamed_its_own": {
+    "from": "if (row.quarantines > blamed and row.phase == Quarantined and row.owner == Some(w))",
+    "to": "if (row.quarantines > blamed)"
   }
 }
