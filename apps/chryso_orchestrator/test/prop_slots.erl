@@ -259,7 +259,7 @@ returned(Call) ->
         Ended -> Ended
     end.
 
-%% Every process under a slot tree.
+%% Every slot's liveness controller, through its tree.
 children() ->
     slot_trees:controllers().
 

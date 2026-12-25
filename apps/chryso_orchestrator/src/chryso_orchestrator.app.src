@@ -13,6 +13,7 @@
         chryso_lifecycle_ctl,
         chryso_pool_sup,
         chryso_pool_port,
+        chryso_slot_status,
         chryso_slot_tree_sup,
         chryso_slot_keeper,
         chryso_pool_operator,

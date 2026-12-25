@@ -17,7 +17,7 @@ slot index is below 63 (`slot()`), and any other raises.
 """.
 
 -export([live_child/2, slot_spec/2, operator_spec/1, fleet_spec/1, name/1, tree/1, slots/1]).
--export([unit_spec/3, admit_spec/1, life/1]).
+-export([unit_spec/3, admit_spec/1, life/1, life_child/2]).
 -export([status/0, describe/1, want/3, revive/1, deployed/2]).
 -export([assign/2, release/1, reclaim/1, pardon/1, fleet/0, fleet_replay/0, ready_routes/1]).
 -export_type([config/0, fleet_config/0, slot/0]).
@@ -95,6 +95,19 @@ live_child(Config, K) ->
         id => live,
         start => {chryso_controller, start_link, [name(K), slot_spec(Config, K)]},
         restart => temporary,
+        shutdown => 2000
+    }.
+
+-doc """
+Slot `K`'s lifecycle as a child of its tree: `permanent`, restarted by the
+tree at a fresh incarnation (`chryso_slot_tree:start_life/2`).
+""".
+-spec life_child(Config :: config(), K :: slot()) -> supervisor:child_spec().
+life_child(Config, K) ->
+    #{
+        id => life,
+        start => {chryso_slot_tree, start_life, [K, unit_spec(Config, K, 0)]},
+        restart => permanent,
         shutdown => 2000
     }.
 

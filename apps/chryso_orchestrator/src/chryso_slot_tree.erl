@@ -2,24 +2,43 @@
 -moduledoc """
 One slot's processes, `one_for_one`, registered as `chryso_slots:tree(K)`.
 
-It starts empty. `chryso_slot_keeper` starts the slot's liveness controller
-in it as a `temporary` child (`chryso_slots:live_child/2`): the operator
-paces that controller's restarts, so its crashes never spend this tree's
-intensity (3 in 10 s).
+- The slot's lifecycle (`chryso_slots:life_child/2`), `permanent`: this
+  tree restarts it, each time at a higher incarnation, and four crashes in
+  10 s end the tree.
+- The slot's liveness controller (`chryso_slots:live_child/2`), started by
+  `chryso_slot_keeper` as a `temporary` child: the operator paces its
+  restarts, so its crashes never spend this tree's intensity.
 
-`init/1` first reaps a controller a killed tree left (`chryso_orphans`).
+A tree that ends takes both with it and logs a supervisor report with
+`reason => reached_max_restart_intensity`. The keeper sees the controller
+go, and the operator starts the tree again.
+
+`init/1` first reaps what a killed tree left (`chryso_orphans`).
 """.
 -behaviour(supervisor).
 
--export([start_link/1, init/1]).
+-export([start_link/2, start_life/2, init/1]).
 
--doc "Start slot `K`'s tree.".
--spec start_link(K :: chryso_slots:slot()) -> supervisor:startlink_ret().
-start_link(K) ->
-    supervisor:start_link({local, chryso_slots:tree(K)}, ?MODULE, K).
+-doc "Start slot `K`'s tree; `Lives` holds every slot's lifecycle child.".
+-spec start_link(Lives :: chryso_slot_tree_sup:lives(), K :: chryso_slots:slot()) ->
+    supervisor:startlink_ret().
+start_link(Lives, K) ->
+    supervisor:start_link({local, chryso_slots:tree(K)}, ?MODULE, {maps:get(K, Lives), K}).
+
+-doc """
+Start slot `K`'s lifecycle from its engine `Spec`, at a fresh incarnation:
+the number only rises within one BEAM, so a restarted lifecycle's rows
+outrank the dead one's.
+""".
+-spec start_life(K :: chryso_slots:slot(), Spec :: chryso_controller:spec()) ->
+    gen_statem:start_ret().
+start_life(K, #{params := Params} = Spec) ->
+    Inc = erlang:unique_integer([monotonic, positive]),
+    chryso_controller:start_link(chryso_slots:life(K), Spec#{params := Params#{inc := Inc}}).
 
 -doc false.
--spec init(chryso_slots:slot()) -> {ok, {supervisor:sup_flags(), [supervisor:child_spec()]}}.
-init(K) ->
-    ok = chryso_orphans:reap([chryso_slots:name(K)]),
-    {ok, {#{strategy => one_for_one, intensity => 3, period => 10}, []}}.
+-spec init({supervisor:child_spec(), chryso_slots:slot()}) ->
+    {ok, {supervisor:sup_flags(), [supervisor:child_spec()]}}.
+init({Life, K}) ->
+    ok = chryso_orphans:reap([chryso_slots:life(K), chryso_slots:name(K)]),
+    {ok, {#{strategy => one_for_one, intensity => 3, period => 10}, [Life]}}.

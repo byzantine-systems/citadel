@@ -9,6 +9,8 @@ and each kill restarts only what the supervision boundaries say.
 |---|---|
 | the keeper not starting a slot's tree before its controller | the setup, which waits for three controllers |
 | a registered name missing from the `.app.src` | every_registered_name_is_declared |
+| a slot tree started without its lifecycle | every_tree_runs_an_untold_lifecycle |
+| the status process after the slot trees | the_pool_starts_in_this_order_test |
 | the keeper ahead of the slot trees in the pool | the_pool_starts_in_this_order_test |
 | the pool supervisor `one_for_all` | a_killed_keeper_leaves_the_controllers_running |
 | the top supervisor `rest_for_one` with the pool first | a_pool_crash_leaves_the_drivers_alone |
@@ -54,6 +56,7 @@ and each kill restarts only what the supervision boundaries say.
 slots_test_() ->
     {foreach, fun setup/0, fun cleanup/1, [
         fun the_operator_keeps_one_controller_per_slot/1,
+        fun every_tree_runs_an_untold_lifecycle/1,
         fun every_registered_name_is_declared/1,
         fun a_wanted_idle_slot_is_deployed/1,
         fun a_stall_turns_hung/1,
@@ -100,12 +103,43 @@ the_operator_keeps_one_controller_per_slot(_) ->
         ?_assertEqual(lists:sort(Trees), lists:sort(slot_trees:trees()))
     ].
 
+%% Each tree runs its slot's lifecycle, which publishes its row untold. No
+%% slot is live here, so Q4 has nothing to refuse: `prop_pool_restart` kills
+%% a lifecycle that plans untold.
+every_tree_runs_an_untold_lifecycle(_) ->
+    Lives = [whereis(chryso_slots:life(K)) || K <- [0, 1, 2]],
+    Rows = until(fun() ->
+        case chryso_slot_status:rows() of
+            #{0 := _, 1 := _, 2 := _} -> true;
+            _ -> false
+        end
+    end),
+    Decided = [
+        maps:get(decided, chryso_controller:snapshot(Life, 5000))
+     || Life <- Lives, is_pid(Life)
+    ],
+    [
+        ?_assert(lists:all(fun is_pid/1, Lives)),
+        ?_assertEqual(lists:sort(Lives), lists:sort(slot_trees:lifecycles())),
+        ?_assertEqual(ok, Rows),
+        ?_assertEqual(
+            [false, false, false], [
+                maps:get(told, R)
+             || R <- maps:values(chryso_slot_status:rows())
+            ]
+        ),
+        ?_assertEqual([0, 0, 0], Decided)
+    ].
+
 %% The `.app.src` lists every name the running tree registers, but for the
-%% two each slot has, which follow the layout.
+%% three each slot has, which follow the layout.
 every_registered_name_is_declared(Sup) ->
     _ = application:load(chryso_orchestrator),
     {ok, Declared} = application:get_key(chryso_orchestrator, registered),
-    PerSlot = [N || K <- [0, 1, 2], N <- [chryso_slots:name(K), chryso_slots:tree(K)]],
+    PerSlot = [
+        N
+     || K <- [0, 1, 2], N <- [chryso_slots:name(K), chryso_slots:tree(K), chryso_slots:life(K)]
+    ],
     Running = [chryso_orchestrator_sup | names(Sup)],
     ?_assertEqual(lists:sort(Declared), lists:sort(Running -- PerSlot)).
 
@@ -132,6 +166,7 @@ the_pool_starts_in_this_order_test() ->
     ?assertEqual(
         [
             chryso_pool_port,
+            chryso_slot_status,
             chryso_slot_tree_sup,
             chryso_pool_fleet,
             chryso_dispatch,

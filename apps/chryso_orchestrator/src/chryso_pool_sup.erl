@@ -4,23 +4,30 @@ The pool, `rest_for_one`, 3 restarts in 10 s. A crash restarts what
 follows it:
 
 1. `chryso_pool_port`, the one owner of `/dev/chrysopool`.
-2. `chryso_slot_tree_sup`, one tree per slot (`chryso_slot_tree`) holding
-   that slot's processes, today its liveness controller.
-3. `chryso_pool_fleet`, the slot lifecycle (`chryso_slot_fleet`): which
+2. `chryso_slot_status`, each slot's newest published row and view.
+3. `chryso_slot_tree_sup`, one tree per slot (`chryso_slot_tree`) holding
+   that slot's processes: its lifecycle and its liveness controller.
+4. `chryso_pool_fleet`, the slot lifecycle (`chryso_slot_fleet`): which
    workload runs where, committed and started through the ports.
-4. `chryso_dispatch`, which routes work to the slots the lifecycle has
+5. `chryso_dispatch`, which routes work to the slots the lifecycle has
    ready.
-5. `chryso_slot_keeper`, which starts and watches the trees' controllers.
-6. `chryso_pool_operator`, which keeps one controller per slot through the
+6. `chryso_slot_keeper`, which starts and watches the trees' controllers.
+7. `chryso_pool_operator`, which keeps one controller per slot through the
    keeper and reports a hung slot to the fleet by name.
-7. `chryso_metrics_sup`, which keeps `chryso_metrics`, the sampler (B6.11),
+8. `chryso_metrics_sup`, which keeps `chryso_metrics`, the sampler (B6.11),
    and keeps its crashes out of this supervisor's intensity.
 
-The slot trees come right after the port, so no crash of the fleet, the
-dispatcher, the keeper or the operator reaches a slot's processes, and a
-slot's own crashes are its tree's, never this supervisor's (W48). The four
-after the trees keep the order they had. A restarted fleet adopts every
-slot by STOP and a newer generation. Laws T1 to T9 in `prop_pool_restart`.
+The status process and the slot trees come right after the port, so no
+crash of the fleet, the dispatcher, the keeper or the operator reaches a
+slot's processes, and a slot's own crashes are its tree's, never this
+supervisor's (W48). The status process is ahead of the trees: a row is
+never published to a process younger than its writer. The four after the
+trees keep the order they had.
+
+Each tree's lifecycle (`chryso_slot_unit`) reads its slot and publishes
+its row, and commands nothing: nobody tells it yet, and the fleet is still
+the one lifecycle that acts. A restarted fleet adopts every slot by STOP
+and a newer generation. Laws T1 to T9 in `prop_pool_restart`.
 """.
 -behaviour(supervisor).
 
@@ -51,8 +58,17 @@ init(#{device := Device, layout := Layout} = Config) ->
             shutdown => 2000
         },
         #{
+            id => chryso_slot_status,
+            start =>
+                {chryso_slot_status, start_link, [#{K => chryso_slots:life(K) || K <- Slots}]},
+            shutdown => 2000
+        },
+        #{
             id => chryso_slot_tree_sup,
-            start => {chryso_slot_tree_sup, start_link, [Slots]},
+            start =>
+                {chryso_slot_tree_sup, start_link, [
+                    #{K => chryso_slots:life_child(Config, K) || K <- Slots}
+                ]},
             type => supervisor,
             shutdown => infinity
         },
