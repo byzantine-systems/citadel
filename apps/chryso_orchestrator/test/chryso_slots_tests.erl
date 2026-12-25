@@ -7,7 +7,7 @@ and each kill restarts only what the supervision boundaries say.
 
 | Planted defect | Caught by |
 |---|---|
-| the keeper not starting a slot's tree before its controller | the setup, which waits for three controllers |
+| the keeper not starting a slot's tree before its controller | `prop_pool_restart` (T3): an ended tree never comes back |
 | a registered name missing from the `.app.src` | every_registered_name_is_declared |
 | a slot tree started without its lifecycle | every_tree_runs_an_untold_lifecycle |
 | the status process after the slot trees | the_pool_starts_in_this_order_test |

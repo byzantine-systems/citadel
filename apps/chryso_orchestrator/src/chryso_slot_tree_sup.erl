@@ -1,11 +1,16 @@
 -module(chryso_slot_tree_sup).
 -moduledoc """
 The slot trees, a dynamic supervisor: each child is one slot's
-`chryso_slot_tree`, started by `chryso_slot_keeper` with the slot's number.
+`chryso_slot_tree`, started with the slot's number.
+
+`start_link/1` starts every slot's tree before it returns, so whatever
+starts after this supervisor finds each slot's lifecycle running. A tree
+that refuses to start is left out and costs nothing here.
 
 Trees are `temporary`, so this supervisor never restarts one and never
-spends an intensity. A tree that ends is the pool operator's to bring back,
-which backs off and quarantines per slot (`chryso_pool_set`).
+spends an intensity. A tree that ends, or never started, is the pool
+operator's to bring back through `chryso_slot_keeper`, which backs off and
+quarantines per slot (`chryso_pool_set`).
 
 `init/1` first reaps every tree, lifecycle and controller a killed
 incarnation left (`chryso_orphans`), so the keeper started after it adopts
@@ -19,10 +24,15 @@ none of them.
 -doc "Each slot's lifecycle, as the child its tree runs.".
 -type lives() :: #{chryso_slots:slot() => supervisor:child_spec()}.
 
--doc "Start the supervisor; each child is `chryso_slot_tree:start_link(Lives, K)`.".
+-doc "Start the supervisor and every slot's tree, `chryso_slot_tree:start_link(Lives, K)`.".
 -spec start_link(Lives :: lives()) -> supervisor:startlink_ret().
 start_link(Lives) ->
-    supervisor:start_link({local, ?MODULE}, ?MODULE, Lives).
+    maybe
+        {ok, Sup} ?= supervisor:start_link({local, ?MODULE}, ?MODULE, Lives),
+        %% A refusal is the operator's to retry, never this start's failure.
+        _ = [supervisor:start_child(Sup, [K]) || K <- lists:sort(maps:keys(Lives))],
+        {ok, Sup}
+    end.
 
 -doc false.
 -spec init(lives()) -> {ok, {supervisor:sup_flags(), [supervisor:child_spec()]}}.
