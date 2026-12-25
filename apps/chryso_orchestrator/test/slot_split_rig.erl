@@ -3,12 +3,12 @@
 The split's processes over the fake pool, for the adapters' tests: the pool
 port, the Root port over `pool_root_bridge` and `chryso_slot_status`, with a
 lifecycle per slot and the admitter started on request, bare (`admitter/0`)
-or through `chryso_pool_fleet` (`fleet/1,2`). Root holds every slot stopped
+or through `chryso_pool_fleet` (`fleet/0,1`). Root holds every slot stopped
 at the start. Nothing is linked to the caller.
 """.
 
--export([start/0, stop/1, unit/2, admitter/0, fleet/1, fleet/2, config/0, classes/0]).
--export([until/1, kill/1, row/1, view/1, table/0, settled/0]).
+-export([start/0, stop/1, unit/2, unit/3, admitter/0, fleet/0, fleet/1, config/0, classes/0]).
+-export([until/1, kill/1, row/1, view/1, table/0, settled/0, heard/0]).
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
 
 -define(LAYOUT, #{classes => [0, 0, 1], child_base => 6}).
@@ -55,15 +55,17 @@ reap() ->
         [?ADMITTER | Lives] ++
             [chryso_slot_status, chryso_root_port, chryso_pool_port, chryso_fake_pool]
     ),
-    _ = persistent_term:erase({chryso_slots, table}),
-    ok.
+    pool_test_config:forget().
 
 slots() -> lists:seq(0, length(classes()) - 1).
 
 %% Slot `K`'s lifecycle at incarnation `Inc`.
 unit(K, Inc) ->
+    unit(K, Inc, config()).
+
+unit(K, Inc, Config) ->
     {ok, Pid} = chryso_controller:start_link(
-        chryso_slots:life(K), chryso_slots:unit_spec(config(), K, Inc)
+        chryso_slots:life(K), chryso_slots:unit_spec(Config, K, Inc)
     ),
     unlink(Pid),
     Pid.
@@ -73,12 +75,12 @@ admitter() ->
     unlink(Pid),
     Pid.
 
-%% The admitter through its own module, waiting `HeardMs` for the slots.
-fleet(HeardMs) ->
-    fleet(chryso_slots:admit_spec(config()), HeardMs).
+%% The admitter through its own module.
+fleet() ->
+    fleet(chryso_slots:admit_spec(config())).
 
-fleet(Spec, HeardMs) ->
-    {ok, Pid} = chryso_pool_fleet:start_link(Spec, #{slots => slots(), heard_ms => HeardMs}),
+fleet(Spec) ->
+    {ok, Pid} = chryso_pool_fleet:start_link(Spec),
     unlink(Pid),
     Pid.
 
@@ -104,6 +106,23 @@ settled() ->
                 end,
                 maps:to_list(Table)
             )
+    end).
+
+%% Every running lifecycle's published row has applied an entry, so the
+%% next reading shows the lowest slot of a class free (W69). The admitter is
+%% not asked.
+heard() ->
+    until(fun() ->
+        lists:all(
+            fun(K) ->
+                case {whereis(chryso_slots:life(K)), row(K)} of
+                    {undefined, _} -> true;
+                    {_, #{applied := A}} -> A >= 1;
+                    {_, none} -> false
+                end
+            end,
+            slots()
+        )
     end).
 
 row(K) ->
