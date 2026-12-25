@@ -112,16 +112,16 @@ model(Name, Timeout) ->
     gen_statem:call(Name, model, Timeout).
 
 -doc """
-Ask the controller registered as `Name` for its `report` or its `model`
-within `Timeout`, for an observer that must not fail when the controller is
-down or restarting: `{reply, Answer}`, or `unknown` when it is not
+Ask the controller registered as `Name` for its `report`, its `model` or a
+`scan` within `Timeout`, for a caller that must not fail when the controller
+is down or restarting: `{reply, Answer}`, or `unknown` when it is not
 registered, died with the request, or did not answer in time. The request
 API's documented results are matched, never an exit caught, and a timed-out
 request is abandoned, so a late reply is dropped.
 """.
--spec ask(Name :: atom(), Request :: report | model, Timeout :: timeout()) ->
+-spec ask(Name :: atom(), Request :: report | model | scan, Timeout :: timeout()) ->
     {reply, term()} | unknown.
-ask(Name, Request, Timeout) when Request =:= report; Request =:= model ->
+ask(Name, Request, Timeout) when Request =:= report; Request =:= model; Request =:= scan ->
     case whereis(Name) of
         undefined ->
             unknown;

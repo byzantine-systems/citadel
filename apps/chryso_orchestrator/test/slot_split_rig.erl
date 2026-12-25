@@ -2,11 +2,12 @@
 -moduledoc """
 The split's processes over the fake pool, for the adapters' tests: the pool
 port, the Root port over `pool_root_bridge` and `chryso_slot_status`, with a
-lifecycle per slot and the admitter started on request. Root holds every
-slot stopped at the start. Nothing is linked to the caller.
+lifecycle per slot and the admitter started on request, bare (`admitter/0`)
+or through `chryso_pool_fleet` (`fleet/1,2`). Root holds every slot stopped
+at the start. Nothing is linked to the caller.
 """.
 
--export([start/0, stop/1, unit/2, admitter/0, config/0, classes/0]).
+-export([start/0, stop/1, unit/2, admitter/0, fleet/1, fleet/2, config/0, classes/0]).
 -export([until/1, kill/1, row/1, view/1, table/0, settled/0]).
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
 
@@ -69,6 +70,15 @@ unit(K, Inc) ->
 
 admitter() ->
     {ok, Pid} = chryso_controller:start_link(?ADMITTER, chryso_slots:admit_spec(config())),
+    unlink(Pid),
+    Pid.
+
+%% The admitter through its own module, waiting `HeardMs` for the slots.
+fleet(HeardMs) ->
+    fleet(chryso_slots:admit_spec(config()), HeardMs).
+
+fleet(Spec, HeardMs) ->
+    {ok, Pid} = chryso_pool_fleet:start_link(Spec, #{slots => slots(), heard_ms => HeardMs}),
     unlink(Pid),
     Pid.
 

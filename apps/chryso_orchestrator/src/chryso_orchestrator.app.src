@@ -45,6 +45,7 @@
         chryso_pool_admit_adapter,
         chryso_pool_device,
         chryso_pool_files,
+        chryso_pool_fleet,
         chryso_pool_identity,
         chryso_pool_page,
         chryso_pool_port,
