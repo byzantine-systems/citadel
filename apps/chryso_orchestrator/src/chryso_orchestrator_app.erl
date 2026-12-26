@@ -110,11 +110,12 @@ stop(_State) ->
     _ = [persistent_term:erase(Key) || {Key, _} <- persistent_term:get(), owned(Key)],
     ok.
 
-%% The terms the tree writes: the drivers' wants, each slot's want and the
-%% dispatcher's handle.
+%% The terms the tree writes: the drivers' wants, each slot's want, the
+%% admitter's table and the dispatcher's handle.
 -spec owned(term()) -> boolean().
 owned({chryso_orchestrator, wants}) -> true;
 owned({chryso_slots, want, _K}) -> true;
+owned({chryso_slots, table}) -> true;
 owned({chryso_dispatch, handle}) -> true;
 owned(_Key) -> false.
 
