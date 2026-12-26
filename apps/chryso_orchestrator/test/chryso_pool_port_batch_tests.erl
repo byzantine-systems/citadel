@@ -18,11 +18,15 @@ The scan law (W25): the scan tick hints every slot the port last saw live,
 whoever started it, so a lost wake-up on a slot started outside the port
 (the pool fixture's, or one adopted after a BEAM reset) is recovered too.
 
+The period law (W72): sixteen lifecycles started at different times settle
+on one phase, so a period costs a few pool reads and not one per slot.
+
 | Planted defect | Caught by |
 |---|---|
 | the scan hinting only the slots this port committed (the code before W25) | the scan woke slot 1 anyway |
 | each read served alone, no batch (`f12`) | bounded work, bounded wait |
 | the batch answered from the previous batch's observation (`f13`) | fresh |
+| each controller's period counted from its own last read (the code before W72) | sixteen lifecycles share a period's reads |
 """.
 -include_lib("eunit/include/eunit.hrl").
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
@@ -60,6 +64,51 @@ the_scan_hints_a_slot_it_did_not_commit(_Port) ->
     [
         {"the port never committed slot 1", ?_assertNot(maps:is_key(1, Committed))},
         {"the scan woke slot 1 anyway", ?_assert(After > Before)}
+    ].
+
+%% W72: ten periods of 200 ms, each at most five pool reads, where a phase
+%% per slot costs about sixteen.
+period_test_() ->
+    {setup, fun period_setup/0, fun period_cleanup/1, fun sixteen_lifecycles_share_a_period/1}.
+
+period_setup() ->
+    ok = pool_counting_device:setup(),
+    Classes = lists:duplicate(12, 0) ++ lists:duplicate(4, 1),
+    Layout = #{classes => Classes, child_base => 6},
+    Slots = lists:seq(0, 15),
+    {ok, _} = chryso_fake_pool:start(Layout),
+    {ok, Port} = chryso_pool_port:start_link(pool_counting_device, Layout, #{scan_ms => 0}),
+    {ok, Status} = chryso_slot_status:start_link(#{K => chryso_slots:life(K) || K <- Slots}),
+    Config = (pool_test_config:base({12, 4, 6}))#{resync_ms := 200},
+    Lives = lists:map(
+        fun(K) ->
+            timer:sleep(12),
+            {ok, P} = chryso_controller:start_link(
+                chryso_slots:life(K), chryso_slots:unit_spec(Config, K, 1)
+            ),
+            P
+        end,
+        Slots
+    ),
+    Pids = Lives ++ [Status, Port],
+    [unlink(P) || P <- Pids],
+    Pids.
+
+period_cleanup(Pids) ->
+    [slot_split_rig:kill(P) || P <- Pids],
+    ok = chryso_fake_pool:stop(),
+    ok = pool_counting_device:teardown().
+
+sixteen_lifecycles_share_a_period(_) ->
+    timer:sleep(400),
+    Rows = maps:size(chryso_slot_status:rows()),
+    Before = pool_counting_device:reads(),
+    timer:sleep(2000),
+    Reads = pool_counting_device:reads() - Before,
+    [
+        {"every lifecycle reads", ?_assertEqual(16, Rows)},
+        {"sixteen lifecycles share a period's reads", ?_assertMatch(N when N >= 5, Reads)},
+        {"sixteen lifecycles share a period's reads", ?_assertMatch(N when N =< 50, Reads)}
     ].
 
 setup() ->

@@ -31,8 +31,9 @@ its outcome or deadline. At most one read is out at a time. An abandoned
 read is removed from the request collection, so its late reply is a stray
 message, logged and dropped, and never reaches the model.
 
-The next read is due at the earlier of `resync_ms` after the last one and
-the time the model's wake names (`chryso_wake:next/1`). What is kept is one
+The next read is due at the earlier of the next multiple of `resync_ms` on
+the node's clock (`chryso_wake:tick/2`, so controllers with one period read
+together) and the time the model's wake names (`chryso_wake:next/1`). What is kept is one
 `persistent_term` record, written by an `intent` call (the adapter's fold)
 and by a keep effect, and fed again when the engine restarts. Time is
 milliseconds since the engine started.
@@ -294,14 +295,16 @@ answered({snapshot, From, Snap}, {error, _}, Data) ->
     {keep_state, Data, [{reply, From, Snap}]}.
 
 %% Read N answered (or lost): its observation goes in after a tick, and the
-%% next read is due one resync from now.
+%% next read is due at the resync period's next tick.
 -spec observed({reply, term()} | lost, pos_integer(), data()) ->
     gen_statem:event_handler_result(chryso_reconciler:phase()).
-observed(Answer, N, #{spec := Spec} = Data) ->
+observed(Answer, N, #{spec := Spec, origin := Origin} = Data) ->
     #{adapter := Adapter, adapter_params := AP, resync_ms := Resync} = Spec,
     Now = now(Data),
     Inputs = Adapter:observation(Answer, N, Now, AP),
-    {Data1, Actions} = feed([{tick, Now} | Inputs], Data#{next_read := Now + Resync}),
+    {Data1, Actions} = feed([{tick, Now} | Inputs], Data#{
+        next_read := chryso_wake:tick(Origin + Now, Resync) - Origin
+    }),
     {Data2, Replies} = answer_scans(N, Data1),
     settle(Data2, [{{timeout, read_deadline}, cancel} | Actions] ++ Replies).
 
