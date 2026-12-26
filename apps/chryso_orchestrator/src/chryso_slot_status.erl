@@ -6,9 +6,16 @@ and every reader asks this process, never N lifecycles.
 
 - **Newest wins**: rows of one slot order by incarnation then `n`, so a
   repeat or a late row changes nothing, in any arrival order.
-- **One writer**: only the pid registered under the slot's name writes.
+- **One writer**: a pid becomes a slot's writer by holding its name at its
+  first row, and writes that entry until its `'DOWN'` or a newer
+  incarnation's row: a lifecycle that vacates casts its last row and ends,
+  so that row is handled after the name is gone (W78). A writer gone before
+  any row of its was taken leaves none.
 - **Its own row**: a writer's death removes the row it wrote, never a newer
   incarnation's. Each writer has its own monitor.
+- **Vacated**: a writer that ends `normal` after a row saying `vacated`
+  leaves that row, with no writer, until a newer incarnation's first row.
+  Any other end removes it.
 - **Absent**: a slot with no row is in none of `rows`, `views`, `routes`.
 - **Routes**: exactly the rows whose phase is `ready`, with their generation.
 
@@ -27,9 +34,12 @@ state. Laws in `prop_slot_status`.
 -doc "The registered name of each slot's lifecycle: who may write its row.".
 -type names() :: #{non_neg_integer() => atom()}.
 
--doc "A slot's newest row and view, its writer and the monitor on it.".
+-doc "A slot's newest row and view, its writer and the monitor on it, or neither once it vacated.".
 -type entry() :: #{
-    pid := pid(), mon := reference(), row := chryso_slot_unit:row(), view := map()
+    pid := pid() | none,
+    mon := reference() | none,
+    row := chryso_slot_unit:row(),
+    view := map()
 }.
 -doc "Who may write each slot, and what each wrote last.".
 -type state() :: #{names := names(), slots := #{non_neg_integer() => entry()}}.
@@ -102,7 +112,7 @@ handle_cast(
     #{names := Names, slots := Slots} = State
 ) when is_pid(Pid), is_integer(Inc), is_integer(N), is_map(View), is_map_key(K, Names) ->
     Held = maps:get(K, Slots, none),
-    case whereis(maps:get(K, Names)) =:= Pid andalso newer({Inc, N}, Held) of
+    case writes(Pid, maps:get(K, Names), Held) andalso newer({Inc, N}, Held) of
         true -> {noreply, State#{slots := Slots#{K => entry(Pid, Row, View, Held)}}};
         false -> {noreply, State}
     end;
@@ -111,12 +121,26 @@ handle_cast(_Other, State) ->
 
 -doc false.
 -spec handle_info(term(), state()) -> {noreply, state()}.
-handle_info({'DOWN', Mon, process, _Pid, _Reason}, #{slots := Slots} = State) ->
+handle_info({'DOWN', Mon, process, _Pid, Reason}, #{slots := Slots} = State) ->
     %% A writer a newer incarnation replaced holds no entry: its monitor
     %% matches none.
-    {noreply, State#{slots := #{K => E || K := #{mon := M} = E <- Slots, M =/= Mon}}};
+    {noreply, State#{slots := maps:filtermap(fun(_K, E) -> ended(Mon, Reason, E) end, Slots)}};
 handle_info(_Other, State) ->
     {noreply, State}.
+
+%% What a writer's end leaves of its entry: all of another writer's, the
+%% row of one that vacated, nothing otherwise.
+-spec ended(reference(), term(), entry()) -> boolean() | {true, entry()}.
+ended(Mon, normal, #{mon := Mon, row := #{vacated := true}} = E) ->
+    {true, E#{pid := none, mon := none}};
+ended(Mon, _Reason, #{mon := M}) ->
+    M =/= Mon.
+
+%% Whether `Pid` may write the slot: the entry's own writer, whose `'DOWN'`
+%% has not been handled yet, or the pid registered under the slot's name.
+-spec writes(pid(), atom(), entry() | none) -> boolean().
+writes(Pid, _Name, #{pid := Pid}) -> true;
+writes(Pid, Name, _Held) -> whereis(Name) =:= Pid.
 
 -spec newer({integer(), integer()}, entry() | none) -> boolean().
 newer(_At, none) -> true;

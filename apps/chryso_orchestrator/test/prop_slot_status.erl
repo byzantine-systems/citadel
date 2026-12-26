@@ -3,15 +3,22 @@
 `chryso_slot_status`: each slot's newest row and view, in one process.
 
 A run drives the real process: writers registered under the slots' names,
-writers that lost the name, strangers, kills and junk. After every step
-`rows/0`, `views/0` and `routes/0` are held to a model of one entry per
-slot. A write is read back by its own sender, and a kill is followed by the
-status's own `'DOWN'` (traced), so every comparison is ordered.
+writers that lost the name, strangers, kills, normal ends and junk. After
+every step `rows/0`, `views/0` and `routes/0` are held to a model of one
+entry per slot. A write is read back by its own sender, and an end is
+followed by the status's own `'DOWN'` (traced), so every comparison is
+ordered.
 
 - **Newest wins** rows of one slot order by incarnation then `n`: a repeat,
   a late row and a lower incarnation change nothing, in any arrival order.
-- **One writer** only the pid registered under the slot's name writes.
+- **One writer** a pid becomes a slot's writer by holding its name at its
+  first row, and writes that entry until it is down or a newer incarnation
+  replaced it: its last row, handled after it ended, counts. A pid with no
+  entry and no name writes nothing.
 - **Its own row** a writer's death removes the row it wrote and no other.
+- **Vacated** a writer that ends `normal` under its own row saying
+  `vacated` leaves that row; any other end, or any other row, removes it.
+  The next incarnation's first row replaces it.
 - **Absent** a slot with no row is in none of the three answers.
 - **Routes** exactly the rows whose phase is `ready`, with their generation.
 - **Junk** a malformed cast, an unknown slot, a stray message or an unknown
@@ -28,6 +35,11 @@ status's own `'DOWN'` (traced), so every comparison is ordered.
 | every row a route | prop_newest_row_of_its_writer, prop_rows_of_one_writer_commute |
 | a row numbered by anything, not an integer | prop_newest_row_of_its_writer |
 | a row naming another slot | prop_newest_row_of_its_writer |
+| a vacated row dropped when its writer ends | prop_newest_row_of_its_writer (`ended_vacated`) |
+| a vacated row kept whatever the end | prop_newest_row_of_its_writer (`killed_vacated`) |
+| any row kept at a normal end | prop_newest_row_of_its_writer (`ended_not_vacated`) |
+| the writer judged by its name at every row (W78) | prop_newest_row_of_its_writer (`last_words_kept`, `last_words_dropped`) |
+| a first row taken from a writer already gone | prop_newest_row_of_its_writer (`last_words_unheard`, over an older vacated row) |
 """.
 -include_lib("proper/include/proper.hrl").
 
@@ -46,11 +58,19 @@ status's own `'DOWN'` (traced), so every comparison is ordered.
     late,
     lower_incarnation,
     lost_the_name,
+    lost_the_name_holding,
     stranger,
     another_slots_writer,
     died_with_its_row,
     died_after_a_newer_row,
     died_holding_the_row_unnamed,
+    ended_vacated,
+    ended_not_vacated,
+    killed_vacated,
+    replaced_a_vacated_row,
+    last_words_kept,
+    last_words_dropped,
+    last_words_unheard,
     junk,
     routed
 ]).
@@ -171,10 +191,23 @@ step({publish, K, N}, #{named := Named, model := Model} = S) when is_map_key(K, 
             #{} -> first
         end,
     Takes = Class =:= first orelse Class =:= newer,
-    write(W, K, Inc, N, Takes, Class, S);
-step({lost_publish, K, N}, #{unnamed := Unnamed} = S) when is_map_key(K, Unnamed) ->
+    Named1 =
+        case {Takes, Model} of
+            {true, #{K := {W0, #{vacated := true}, _}}} when W0 =/= W -> replaced_a_vacated_row;
+            _ -> Class
+        end,
+    write(W, K, Inc, N, Takes, Named1, S);
+step({lost_publish, K, N}, #{unnamed := Unnamed, model := Model} = S) when
+    is_map_key(K, Unnamed)
+->
     [{W, Inc} | _] = maps:get(K, Unnamed),
-    write(W, K, Inc, N, false, lost_the_name, S);
+    %% Without the name it writes only the entry it already holds.
+    {Takes, Class} =
+        case Model of
+            #{K := {W, #{n := N0}, _}} -> {N > N0, lost_the_name_holding};
+            #{} -> {false, lost_the_name}
+        end,
+    write(W, K, Inc, N, Takes, Class, S);
 step({stranger, K, N}, #{named := Named} = S) ->
     W = writer(),
     S1 = write(W, K, 1000, N, false, stranger, S),
@@ -186,7 +219,13 @@ step({stranger, K, N}, #{named := Named} = S) ->
     end;
 step({kill, K}, #{named := Named} = S) when is_map_key(K, Named) ->
     {W, _Inc} = maps:get(K, Named),
-    died(W, K, S#{named := maps:remove(K, Named)});
+    died(W, K, kill, S#{named := maps:remove(K, Named)});
+step({finish, K}, #{named := Named} = S) when is_map_key(K, Named) ->
+    {W, _Inc} = maps:get(K, Named),
+    died(W, K, normal, S#{named := maps:remove(K, Named)});
+step({last_words, K, N}, #{named := Named} = S) when is_map_key(K, Named) ->
+    {W, Inc} = maps:get(K, Named),
+    last_words(W, K, Inc, N, S#{named := maps:remove(K, Named)});
 step({kill_lost, K}, #{unnamed := Unnamed} = S) when is_map_key(K, Unnamed) ->
     [{W, _Inc} | Rest] = maps:get(K, Unnamed),
     Unnamed1 =
@@ -194,7 +233,7 @@ step({kill_lost, K}, #{unnamed := Unnamed} = S) when is_map_key(K, Unnamed) ->
             [] -> maps:remove(K, Unnamed);
             _ -> Unnamed#{K := Rest}
         end,
-    died(W, K, S#{unnamed := Unnamed1});
+    died(W, K, kill, S#{unnamed := Unnamed1});
 step({junk, K, N}, #{status := Status, named := Named} = S) ->
     %% From the slot's own writer when it has one: its name passes, so only
     %% the shape of the cast refuses these.
@@ -246,10 +285,14 @@ write(W, K, Inc, N, Takes, Class, #{model := Model, wrote := Wrote} = S) ->
         end,
     check(Class, [], S1#{last := Got}).
 
-%% `W` is killed: the row it wrote goes, and no other.
-died(W, K, #{status := Status, model := Model, wrote := Wrote} = S) ->
+%% `W` ends, killed or `normal`: the row it wrote goes, unless it ended
+%% `normal` under a row saying `vacated`, and no other row moves.
+died(W, K, How, #{status := Status, model := Model, wrote := Wrote} = S) ->
     Ref = monitor(process, W),
-    exit(W, kill),
+    case How of
+        kill -> exit(W, kill);
+        normal -> W ! finish
+    end,
     receive
         {'DOWN', Ref, process, W, _} -> ok
     end,
@@ -261,18 +304,63 @@ died(W, K, #{status := Status, model := Model, wrote := Wrote} = S) ->
      || lists:member(W, Wrote)
     ],
     {Class, Model1} =
-        case Model of
-            #{K := {W, _, _}} ->
+        case {How, Model} of
+            {normal, #{K := {W, #{vacated := true}, _}}} ->
+                {ended_vacated, Model};
+            {_, #{K := {W, #{vacated := Vacated}, _}}} ->
                 Named = whereis(maps:get(K, ?NAMES)) =/= undefined,
                 {
-                    case Named of
-                        true -> died_holding_the_row_unnamed;
-                        false -> died_with_its_row
+                    case {How, Vacated, Named} of
+                        {normal, false, _} -> ended_not_vacated;
+                        {kill, true, _} -> killed_vacated;
+                        {kill, false, true} -> died_holding_the_row_unnamed;
+                        {kill, false, false} -> died_with_its_row
                     end,
                     maps:remove(K, Model)
                 };
-            #{} ->
+            {_, #{}} ->
                 {[died_after_a_newer_row || lists:member(W, Wrote)], Model}
+        end,
+    check(Class, [], observed(S#{model := Model1})).
+
+%% `W` publishes and ends `normal` while the status process is suspended,
+%% so its row is handled after it is gone (W78). A writer that holds the
+%% slot's entry is still its writer; one that holds none is a stranger.
+last_words(W, K, Inc, N, #{status := Status, model := Model, wrote := Wrote} = S) ->
+    Row = row(K, Inc, N),
+    View = view(Row),
+    ok = sys:suspend(Status),
+    ok = ask(W, fun() ->
+        {Server, Msg} = chryso_slot_status:publication(K, Row, View),
+        gen_server:cast(Server, Msg)
+    end),
+    Ref = monitor(process, W),
+    W ! finish,
+    receive
+        {'DOWN', Ref, process, W, _} -> ok
+    end,
+    ok = sys:resume(Status),
+    _ = [
+        receive
+            {trace, Status, 'receive', {'DOWN', _, process, W, _}} -> ok
+        after 1000 -> no_down
+        end
+     || lists:member(W, Wrote)
+    ],
+    {Class, Model1} =
+        case Model of
+            #{K := {W, #{n := N0} = Row0, View0}} ->
+                {Last, LastView} =
+                    case N > N0 of
+                        true -> {Row, View};
+                        false -> {Row0, View0}
+                    end,
+                case Last of
+                    #{vacated := true} -> {last_words_kept, Model#{K := {W, Last, LastView}}};
+                    #{vacated := false} -> {last_words_dropped, maps:remove(K, Model)}
+                end;
+            #{} ->
+                {last_words_unheard, Model}
         end,
     check(Class, [], observed(S#{model := Model1})).
 
@@ -295,8 +383,12 @@ check(Class, More, #{model := Model, last := Got, seen := Seen} = S) ->
 
 %% A row is a function of who numbered it, so one number is one row.
 row(K, Inc, N) ->
-    Phase = lists:nth(1 + erlang:phash2({K, Inc, N}, 4), [ready, ready, starting, unassigned]),
+    Phase = lists:nth(
+        1 + erlang:phash2({K, Inc, N}, 6),
+        [ready, ready, starting, unassigned, unassigned, unassigned]
+    ),
     #{
+        vacated => Phase =:= unassigned andalso erlang:phash2({vacated, K, Inc, N}, 3) > 0,
         slot => K,
         inc => Inc,
         n => N,
@@ -321,7 +413,9 @@ loop() ->
     receive
         {run, From, Ref, F} ->
             From ! {Ref, F()},
-            loop()
+            loop();
+        finish ->
+            ok
     end.
 
 ask(W, F) ->
@@ -347,6 +441,8 @@ action() ->
         {5, {lost_publish, slot(), range(1, 9)}},
         {3, {stranger, slot(), range(1, 9)}},
         {3, {kill, slot()}},
+        {4, {finish, slot()}},
+        {4, {last_words, slot(), range(1, 9)}},
         {4, {kill_lost, slot()}},
         {1, {junk, slot(), range(1, 6)}}
     ]).
