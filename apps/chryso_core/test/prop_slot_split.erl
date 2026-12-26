@@ -25,11 +25,16 @@ quarantines a stopping slot or completes the drain of a quarantined one
 - **Q5** a tell goes only to a unit whose row has not applied its entry.
 - **S3** with nothing new, delivering what is pending settles every unit
   within `?ROUNDS` rounds, and adds no owner neither kept nor named.
+- **V** a unit that is done may end (`{vacate, K}`): its last row stays, it
+  hears nothing, and `{start, K}` puts a fresh unit in its place. No slot
+  runs a worker while its unit is away, a vacated slot is still free, an
+  assign that races the ending is served by the next unit, and settling
+  ends every done unit and starts exactly those `wanted/3` names.
 - **N1** renaming the workloads renames the replies and views.
 - **R2** a reading taken twice is taken once.
 - **R3** rows of two slots commute unless they compete for a workload (W60).
 
-Eleven interleavings are built step by step, each with the state it must pass
+Thirteen interleavings are built step by step, each with the state it must pass
 through. `prop_every_class_is_reached` holds the random schedules to every
 answer and every turn of the protocol.
 
@@ -55,6 +60,13 @@ answer and every turn of the protocol.
 | a number read again blamed again | Q1, Q2, S3, Q5, a number left behind |
 | a quarantined row blamed whoever owns it | survives here: a unit owns only what its slot is kept for. `prop_pool_admit` B1 kills it |
 | readings ordered by workload name | survives, as R3 says: rows that do not compete commute |
+| a unit done while Root still runs its slot | V in Q2 (a worker with no unit), S3 |
+| a unit done with a command out | S3 |
+| a row that never says `vacated` | an assign racing a vacate, a vacated slot stays ended |
+| wanted without the table's number | an assign racing a vacate, Q2, S3 |
+| every slot always wanted | a vacated slot stays ended, S3 |
+| wanted without Root's row | survives here: no world starts a slot behind its unit. `prop_slot_unit` kills it |
+| done before the plan that publishes the row | survives here: a unit is asked after its plan. `prop_slot_unit` kills it (W77) |
 | a view published only when the row changes | survives here: the admitter reads rows only. `prop_slot_unit` kills it |
 """.
 -include_lib("proper/include/proper.hrl").
@@ -79,7 +91,9 @@ answer and every turn of the protocol.
     prop_a_release_told_twice_drains_once/0,
     prop_settling_races_adoption/0,
     prop_a_gone_slot_frees_its_workload/0,
-    prop_a_number_left_behind_is_nobodys/0
+    prop_a_number_left_behind_is_nobodys/0,
+    prop_an_assign_racing_a_vacate/0,
+    prop_a_vacated_slot_stays_ended/0
 ]).
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
 
@@ -112,7 +126,10 @@ answer and every turn of the protocol.
     owned_first,
     retold,
     recalled,
-    blamed
+    blamed,
+    vacated,
+    started,
+    unheard
 ]).
 
 %% --- Q1 ---------------------------------------------------------------------------
@@ -715,6 +732,91 @@ prop_a_number_left_behind_is_nobodys() ->
         end
     ).
 
+%% V4: an assign meets a slot whose unit is ending. Whether the unit ends
+%% before the ask, before the tell or not at all, the workload runs there.
+prop_an_assign_racing_a_vacate() ->
+    ?FORALL(
+        {X, Order},
+        {elements(?WORKLOADS), oneof([ended_first, tell_unheard, told_first])},
+        begin
+            W0 = booted({unlimited, infinity}, lists:duplicate(4, {unset, 0, none})),
+            Done = chryso_slot_unit:done(unit(0, W0)),
+            W1 =
+                case Order of
+                    ended_first -> step({vacate, 0}, W0);
+                    _ -> W0
+                end,
+            W2 = ask({assign, X, 0}, W1),
+            W3 =
+                case Order of
+                    ended_first -> deliver_tells(W2);
+                    tell_unheard -> deliver_tells(step({vacate, 0}, W2));
+                    told_first -> step({vacate, 0}, deliver_tells(W2))
+                end,
+            W4 = settle(W3#{seen := []}),
+            Ended = Order =/= told_first,
+            Inc =
+                case Ended of
+                    true -> 2;
+                    false -> 1
+                end,
+            ?WHENFAIL(
+                io:format("~0p ~0p ~0p ~0p~n", [Order, reply(W2), maps:get(away, W3), owners(W4)]),
+                Done andalso
+                    %% A vacated slot is free.
+                    reply(W2) =:= {ok, {assigned, 0}} andalso
+                    %% Reached: the tell met no unit, or met it before it ended.
+                    lists:member(0, maps:get(away, W3)) =:= Ended andalso
+                    (Ended orelse owner(unit(0, W3)) =:= X) andalso
+                    lists:member(started, maps:get(seen, W4)) =:= Ended andalso
+                    inc(unit(0, W4)) =:= Inc andalso
+                    owners(W4) =:= #{0 => X} andalso clean(W4)
+            )
+        end
+    ).
+
+%% V2: a slot nobody wants stays ended, whatever is read or restarted, and a
+%% unit started for it anyway ends again after one tell.
+prop_a_vacated_slot_stays_ended() ->
+    ?FORALL(
+        {Rows, Waits, K},
+        {
+            [oneof([{unset, 0, none}, ?LET(G, range(1, 3), {live, G, none})]) || _ <- ?SLOTS],
+            list(
+                oneof([
+                    read,
+                    crash_a,
+                    through,
+                    {tick, 500},
+                    {look, slot()},
+                    {start_wanted, slot()}
+                ])
+            ),
+            slot()
+        },
+        begin
+            W0 = settle(booted({unlimited, infinity}, Rows)),
+            W1 = settle(run(W0#{seen := []}, Waits)),
+            W2 = step({start, K}, W1),
+            W3 = settle(W2),
+            ?WHENFAIL(
+                io:format("~0p ~0p ~0p~n", [
+                    maps:get(away, W0), maps:get(seen, W1), inc(unit(K, W3))
+                ]),
+                lists:sort(maps:get(away, W0)) =:= ?SLOTS andalso
+                    not lists:member(started, maps:get(seen, W1)) andalso
+                    lists:sort(maps:get(away, W1)) =:= ?SLOTS andalso
+                    %% Reached: a fresh unit nobody asked for.
+                    not lists:member(K, maps:get(away, W2)) andalso
+                    not told(unit(K, W2)) andalso
+                    lists:sort(maps:get(away, W3)) =:= ?SLOTS andalso
+                    inc(unit(K, W3)) =:= 2 andalso
+                    maps:get(kept, W3) =:= maps:get(kept, W1) andalso
+                    owners(W3) =:= #{} andalso clean(W3)
+            )
+        end
+    ).
+
 %% --- generators -------------------------------------------------------------------
 
 settings() ->
@@ -781,6 +883,9 @@ move() ->
         {3, {fault, slot()}},
         {2, {quarantine, slot()}},
         {2, {crash_u, slot()}},
+        {5, {vacate, slot()}},
+        {3, {start, slot()}},
+        {2, {start_wanted, slot()}},
         {2, crash_a},
         {1, reset},
         {4, {tick, oneof([1, 50, 500])}},
@@ -915,6 +1020,8 @@ start(Settings, Rows) ->
         status => #{},
         held => #{},
         net => [],
+        %% Slots whose unit ended, done: its model stays, and hears nothing.
+        away => [],
         %% Each unit's armed command deadline, as the engine's timer holds it.
         timers => #{},
         seq => 1,
@@ -975,6 +1082,18 @@ told(U) -> chryso_slot_unit:told(U).
 applied(U) -> chryso_slot_unit:applied(U).
 inc(U) -> maps:get(inc, chryso_slot_unit:row(U)).
 
+away(K, #{away := Away}) -> lists:member(K, Away).
+
+%% The keeper's question, from the last row, the kept table and Root's row.
+wanted(K, #{status := Status, kept := Kept, slots := Slots}) ->
+    Seq =
+        case Kept of
+            #{K := {N, _Want}} -> N;
+            #{} -> none
+        end,
+    {Root, _} = slot_world:state(maps:get(K, Slots)),
+    chryso_slot_unit:wanted(maps:get(K, Status, none), Seq, Root).
+
 workload({_Seq, {_Kind, X}}) -> X;
 workload(_) -> none.
 
@@ -1010,6 +1129,7 @@ move({deliver, {tell, K, Seq, Want} = M}, #{net := Net, units := Units} = W0) ->
     Stale = Seq =< applied(U0),
     Tags =
         [stale_tell || Stale] ++
+            [unheard || lists:member(K, maps:get(away, W0))] ++
             [owned_first || not Stale, told(U), owner(U) =/= none, applied(U) < Seq] ++
             [retold || applied(U) > applied(U0), inc(U) > 1],
     check([{{stale_tell_changed, K, Seq}, not Stale orelse U =:= U0}], seen(Tags, W));
@@ -1017,7 +1137,7 @@ move({deliver, {row, K, Row} = M}, #{net := Net, status := Status, units := Unit
     Inc = inc(maps:get(K, Units)),
     Newer =
         case {Row, Status} of
-            {#{inc := Inc, n := N}, #{K := #{n := N0}}} -> N > N0;
+            {#{inc := Inc, n := N}, #{K := #{inc := Inc0, n := N0}}} -> {Inc, N} > {Inc0, N0};
             {#{inc := Inc}, #{}} -> true;
             {_, _} -> false
         end,
@@ -1149,12 +1269,45 @@ move({quarantine, K}, #{slots := Slots, units := Units, hits := Hits} = W) ->
 move({gone, K}, #{slots := Slots} = W) ->
     W#{slots := Slots#{K := slot_world:gone(maps:get(K, Slots))}};
 move({crash_u, K}, #{units := Units, net := Net, status := Status, timers := Timers} = W) ->
-    W#{
-        units := Units#{K := fresh(K, inc(maps:get(K, Units)) + 1)},
-        timers := maps:remove(K, Timers),
-        net := [M || M <- Net, element(2, M) =/= K],
-        status := maps:remove(K, Status)
-    };
+    case away(K, W) of
+        true ->
+            W;
+        false ->
+            W#{
+                units := Units#{K := fresh(K, inc(maps:get(K, Units)) + 1)},
+                timers := maps:remove(K, Timers),
+                net := [M || M <- Net, element(2, M) =/= K],
+                status := maps:remove(K, Status)
+            }
+    end;
+move({vacate, K}, #{units := Units, net := Net, status := Status, timers := Timers} = W) ->
+    %% The unit ends: every row it sent is in, the last one stays.
+    U = maps:get(K, Units),
+    case chryso_slot_unit:done(U) andalso not away(K, W) of
+        true ->
+            seen([vacated], W#{
+                away := [K | maps:get(away, W)],
+                timers := maps:remove(K, Timers),
+                net := [M || M <- Net, not (element(1, M) =:= row andalso element(2, M) =:= K)],
+                status := Status#{K => chryso_slot_unit:row(U)}
+            });
+        false ->
+            W
+    end;
+move({start, K}, #{units := Units, away := Away} = W) ->
+    case away(K, W) of
+        true ->
+            seen([started], W#{
+                units := Units#{K := fresh(K, inc(maps:get(K, Units)) + 1)}, away := Away -- [K]
+            });
+        false ->
+            W
+    end;
+move({start_wanted, K}, W) ->
+    case away(K, W) andalso wanted(K, W) of
+        true -> move({start, K}, W);
+        false -> W
+    end;
 move(crash_a, #{settings := Settings, kept := Kept} = W) ->
     seen(
         [recalled || map_size(Kept) > 0],
@@ -1170,6 +1323,7 @@ move(reset, #{settings := Settings, units := Units} = W) ->
         status := #{},
         held := #{},
         net := [],
+        away := [],
         timers := #{},
         hits := #{},
         restarted := true
@@ -1241,7 +1395,12 @@ lowest_free(Class, Kept, Held) ->
     end.
 
 %% One input to a unit through the engine's step. Rows join the messages.
-unit_input(K, Input, #{units := Units, net := Net, timers := Timers} = W) ->
+unit_input(K, Input, #{units := Units, net := Net, timers := Timers, away := Away} = W) ->
+    unit_input(lists:member(K, Away), K, Input, Units, Net, Timers, W).
+
+unit_input(true, _K, _Input, _Units, _Net, _Timers, W) ->
+    W;
+unit_input(false, K, Input, Units, Net, Timers, W) ->
     U0 = maps:get(K, Units),
     {_Wake, Effects, U} = chryso_reconciler:step(chryso_slot_unit, Input, U0),
     Commands = [E || E <- Effects, element(1, E) =/= publish],
@@ -1296,6 +1455,11 @@ admitter_input(Input, #{admitter := A0, kept := Kept0, net := Net} = W) ->
 %% Q2, folded from the units and the kept table.
 invariants(Move, #{kept := Kept, units := Units, slots := Slots, settings := {Limit, _}} = W) ->
     Owners = [{K, owner(U)} || K := U <- Units, owner(U) =/= none],
+    Unwatched = [
+        K
+     || K <- maps:get(away, W),
+        lists:member(element(1, slot_world:state(maps:get(K, Slots))), [live, quarantined])
+    ],
     Bound = [X || _ := E <- Kept, X <- [workload(E)], X =/= none],
     Astray = [{K, X} || {K, X} <- Owners, workload(maps:get(K, Kept, none)) =/= X],
     Unfollowed = [
@@ -1322,6 +1486,7 @@ invariants(Move, #{kept := Kept, units := Units, slots := Slots, settings := {Li
             },
             {{Move, owner_not_kept, Astray}, Astray =:= []},
             {{Move, entry_not_followed, Unfollowed}, Unfollowed =:= []},
+            {{Move, worker_with_no_unit, Unwatched}, Unwatched =:= []},
             {{Move, over_budget, Disrupting}, length(Disrupting) =< Cap}
         ],
         W
@@ -1360,8 +1525,9 @@ through(W0, Left) ->
         W -> through(W, Left - 1)
     end.
 
-%% S3's procedure: every command answered, every drain's gate opened, the
-%% clock moved `?PACE` a round, until nothing is pending.
+%% S3's procedure: every done unit ended, every wanted one started, every
+%% command answered, every drain's gate opened, the clock moved `?PACE` a
+%% round, until nothing is pending.
 settle(W) ->
     settle(W, 1).
 
@@ -1371,7 +1537,11 @@ settle(#{wrong := Wrong} = W, Round) when Round > ?ROUNDS ->
     W#{wrong := Wrong ++ [{not_settled, observation(W)}]};
 settle(W0, Round) ->
     W1 = lists:foldl(
-        fun(K, Acc) -> through(run(Acc, [{drained, K}, {answer, K}])) end, through(W0), ?SLOTS
+        fun(K, Acc) ->
+            through(run(Acc, [{vacate, K}, {start_wanted, K}, {drained, K}, {answer, K}]))
+        end,
+        through(W0),
+        ?SLOTS
     ),
     W = through(step({tick, ?PACE}, W1)),
     case quiet(W) of
@@ -1379,13 +1549,16 @@ settle(W0, Round) ->
         false -> settle(W, Round + 1)
     end.
 
-quiet(#{units := Units, kept := Kept, slots := Slots, net := Net}) ->
+quiet(#{units := Units, kept := Kept, slots := Slots, net := Net} = W) ->
     Net =:= [] andalso
         lists:all(
             fun({K, U}) ->
                 Life = chryso_slot_unit:life(U),
                 {State, _} = slot_world:state(maps:get(K, Slots)),
-                chryso_slot_life:out(Life) =:= none andalso
+                %% A unit is away exactly when it is done, and then not wanted.
+                away(K, W) =:= chryso_slot_unit:done(U) andalso
+                    not (away(K, W) andalso wanted(K, W)) andalso
+                    chryso_slot_life:out(Life) =:= none andalso
                     case {phase(U), maps:get(K, Kept, none)} of
                         {unassigned, {Seq, free}} -> applied(U) =:= Seq andalso State =/= live;
                         {ready, {Seq, {bound, _}}} -> applied(U) =:= Seq;

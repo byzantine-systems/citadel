@@ -161,7 +161,8 @@ effects_go_to_their_servers_test_() ->
         applied => 1,
         owner => 7,
         names => 7,
-        quarantines => 0
+        quarantines => 0,
+        vacated => false
     },
     [
         ?_assertEqual(

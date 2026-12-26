@@ -24,6 +24,16 @@ quarantines a stopping slot (S48).
   timer publishes nothing.
 - **Late or early** after its first read, told before or after a run of
   reads, the unit settles in the same phase with the same owner.
+- **Vacant** a row says `vacated`, and `done/1` holds after that plan and
+  not before it, exactly when the unit was told, owns nothing, has no
+  command out and Root's row as last read is stopped or never started.
+  Anchors: told `free` under such a row it is done by that plan; under a
+  live row only once the STOP was answered and a read shows it.
+- **Replaced** a done unit is not wanted under the entry it applied, is
+  wanted under any later one, and a fresh unit told that entry settles as
+  the old one would have.
+- **Wanted** `wanted/3` is false only for a vacated row, a table number at
+  or below its applied one and Root stopped or never started.
 
 | Planted defect | Caught by |
 |---|---|
@@ -40,6 +50,14 @@ quarantines a stopping slot (S48).
 | a view published only when the row changes | prop_a_unit_is_its_life_behind_a_gate |
 | the view taken before the life's plan | prop_a_unit_is_its_life_behind_a_gate |
 | the clock left in the view compared | prop_a_unit_is_its_life_behind_a_gate |
+| done before Root shows the slot stopped | prop_done_waits_for_root_to_show_the_stop |
+| done before the first tell | prop_no_command_before_told, prop_told_free_under_a_stopped_row_is_done |
+| done with a command out | prop_a_unit_is_its_life_behind_a_gate |
+| done before the plan that publishes the row (W77) | prop_a_unit_is_its_life_behind_a_gate (`done_by_a_plan`) |
+| a row that never says `vacated` | prop_told_free_under_a_stopped_row_is_done |
+| wanted without the table's number | prop_wanted_unless_vacated_and_current, prop_a_done_unit_replaced_settles_the_same |
+| every slot always wanted | prop_wanted_unless_vacated_and_current |
+| wanted without Root's row | prop_wanted_unless_vacated_and_current |
 """.
 -include_lib("proper/include/proper.hrl").
 
@@ -51,6 +69,10 @@ quarantines a stopping slot (S48).
     prop_told_bound_stops_then_commits_above/0,
     prop_a_tell_taken_twice_is_taken_once/0,
     prop_told_late_or_early/0,
+    prop_told_free_under_a_stopped_row_is_done/0,
+    prop_done_waits_for_root_to_show_the_stop/0,
+    prop_a_done_unit_replaced_settles_the_same/0,
+    prop_wanted_unless_vacated_and_current/0,
     prop_every_tell_is_reached/0
 ]).
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
@@ -106,21 +128,26 @@ prop_nothing_before_the_first_read() ->
             ?WHENFAIL(
                 io:format("~0p~n~0p~n", [Effects, Wrong]),
                 Effects =:= [] andalso Wrong =:= [] andalso
-                    not chryso_slot_unit:told(U) andalso chryso_slot_unit:applied(U) =:= 0
+                    not chryso_slot_unit:told(U) andalso chryso_slot_unit:applied(U) =:= 0 andalso
+                    not chryso_slot_unit:done(U)
             )
         end
     ).
 
-%% Q4: with no tell, every effect is a row.
+%% Q4: with no tell, every effect is a row, none says vacated, and the unit
+%% is never done.
 prop_no_command_before_told() ->
     ?FORALL(
         {Row, Actions},
         {row(), list(untold())},
         begin
-            #{effects := Effects, wrong := Wrong} = run(start(Row), Actions),
+            #{effects := Effects, wrong := Wrong, unit := U} = run(start(Row), Actions),
             Commands = [E || E <- Effects, element(1, E) =/= publish],
+            Vacated = [R || {publish, _, #{vacated := true} = R, _} <- Effects],
             ?WHENFAIL(
-                io:format("~0p~n~0p~n", [Commands, Wrong]), Commands =:= [] andalso Wrong =:= []
+                io:format("~0p~n~0p~n~0p~n", [Commands, Vacated, Wrong]),
+                Commands =:= [] andalso Vacated =:= [] andalso Wrong =:= [] andalso
+                    not chryso_slot_unit:done(U)
             )
         end
     ).
@@ -212,8 +239,123 @@ prop_told_late_or_early() ->
         end
     ).
 
+%% Vacant's first anchor: told `free` under a row Root never started or has
+%% stopped, the unit is done by that plan, its one effect the row saying so.
+prop_told_free_under_a_stopped_row_is_done() ->
+    ?FORALL(
+        {Row, Reads},
+        {resting(), range(1, 3)},
+        begin
+            S0 = run(start(Row), lists:duplicate(Reads, look)),
+            Before = chryso_slot_unit:done(maps:get(unit, S0)),
+            #{effects := Effects, unit := U, wrong := Wrong} =
+                input({tell, 1, free}, S0#{effects := []}),
+            ?WHENFAIL(
+                io:format("~0p~n~0p~n", [Effects, Wrong]),
+                not Before andalso Wrong =:= [] andalso chryso_slot_unit:done(U) andalso
+                    case Effects of
+                        [{publish, ?K, #{vacated := true, applied := 1}, _}] -> true;
+                        _ -> false
+                    end
+            )
+        end
+    ).
+
+%% Vacant's second anchor: under a live row the unit is done neither when
+%% told nor when Root answers the STOP, only once a read shows the slot stopped.
+prop_done_waits_for_root_to_show_the_stop() ->
+    ?FORALL(
+        {G, W},
+        {range(1, 5), elements(?WORKLOADS)},
+        begin
+            Told = input({tell, 1, free}, act(look, start({live, G, W}))),
+            {Answer, World} = slot_world:answer(out(Told), owner(Told), maps:get(world, Told)),
+            Answered = input(Answer, Told#{world := World}),
+            #{effects := Effects, wrong := Wrong} = Read = act(look, Answered#{effects := []}),
+            Done = [chryso_slot_unit:done(maps:get(unit, S)) || S <- [Told, Answered, Read]],
+            ?WHENFAIL(
+                io:format("~0p~n~0p~n~0p~n", [Done, Effects, Wrong]),
+                Done =:= [false, false, true] andalso Wrong =:= [] andalso
+                    case Effects of
+                        [{publish, ?K, #{vacated := true}, _}] -> true;
+                        _ -> false
+                    end
+            )
+        end
+    ).
+
+%% Replaced: the done unit rests under its own entry, is wanted under the
+%% next, and its successor settles that entry as it would have.
+prop_a_done_unit_replaced_settles_the_same() ->
+    ?FORALL(
+        {Row, History, Want},
+        {
+            oneof([resting(), ?LET({G, W}, {range(1, 3), elements(?WORKLOADS)}, {live, G, W})]),
+            oneof([fresh, owned]),
+            want()
+        },
+        begin
+            #{unit := U0, world := World} = S0 = vacated(Row, History),
+            {Root, _} = slot_world:state(World),
+            Last = chryso_slot_unit:row(U0),
+            Applied = chryso_slot_unit:applied(U0),
+            Tell = {tell, Applied + 1, resolve(Want, S0)},
+            Old = settle(input(Tell, S0)),
+            New = settle(input(Tell, act(look, replaced(S0)))),
+            ?WHENFAIL(
+                io:format("old ~0p~nnew ~0p~n", [outcome(Old), outcome(New)]),
+                conjunction([
+                    {done, chryso_slot_unit:done(U0)},
+                    {rests, not chryso_slot_unit:wanted(Last, Applied, Root)},
+                    {wanted_again, chryso_slot_unit:wanted(Last, Applied + 1, Root)},
+                    {same, outcome(Old) =:= outcome(New)},
+                    {newer, maps:get(inc, chryso_slot_unit:row(maps:get(unit, New))) =:= 2},
+                    {clean, maps:get(wrong, Old) =:= [] andalso maps:get(wrong, New) =:= []}
+                ])
+            )
+        end
+    ).
+
+%% A unit brought to done: told `free` at once, or after owning and letting go.
+vacated(Row, fresh) ->
+    settle(act({tell, 1, free}, act(look, start(Row))));
+vacated(Row, owned) ->
+    Ready = settle(act({tell, 1, {bound, a}}, act(look, start(Row)))),
+    settle(act({drained, 0}, act({tell, 1, {release, a}}, Ready))).
+
+%% The next incarnation over the same slot: nothing of the old unit is kept.
+replaced(#{world := World, seq := Seq, wrong := Wrong}) ->
+    S = start({unset, 0, none}),
+    {ok, U} = chryso_slot_unit:init(#{slot => ?K, inc => 2, life => slot_world:config()}),
+    S#{unit := U, world := World, seq := Seq, wrong := Wrong}.
+
+%% Wanted, as its three reasons and their absence.
+prop_wanted_unless_vacated_and_current() ->
+    ?FORALL(
+        {Vacated, Applied, Seq, Root},
+        {
+            boolean(),
+            range(0, 3),
+            oneof([none, range(0, 4)]),
+            elements([unset, stopped, live, quarantined, gone, unknown])
+        },
+        begin
+            {ok, U} = chryso_slot_unit:init(#{slot => ?K, inc => 1, life => slot_world:config()}),
+            Row = (chryso_slot_unit:row(U))#{vacated := Vacated, applied := Applied},
+            Moved = Seq =/= none andalso Seq > Applied,
+            Running = not lists:member(Root, [unset, stopped]),
+            conjunction([
+                {no_row, chryso_slot_unit:wanted(none, Seq, Root)},
+                {row,
+                    chryso_slot_unit:wanted(Row, Seq, Root) =:=
+                        (not Vacated orelse Moved orelse Running)}
+            ])
+        end
+    ).
+
 %% One batch from the run's own seed meets every row of the tell table, every
-%% phase, a row sent for its view alone, and a tick with and without one.
+%% phase, a row sent for its view alone, a tick with and without one, and a
+%% unit vacated before and after owning.
 prop_every_tell_is_reached() ->
     numtests(
         1,
@@ -224,7 +366,7 @@ prop_every_tell_is_reached() ->
                 Seen = lists:usort(
                     lists:append([maps:get(seen, run(start(R), A)) || {R, A} <- Cases])
                 ),
-                Views = [view_only, quiet_tick, loud_tick],
+                Views = [view_only, quiet_tick, loud_tick, {vacated, false}, {vacated, true}],
                 Missing = (?TELLS ++ Views ++ [{phase, P} || P <- ?PHASES]) -- Seen,
                 ?WHENFAIL(io:format("missing ~0p~n", [Missing]), Missing =:= [])
             end
@@ -240,6 +382,13 @@ row() ->
         {3, ?LET({G, W}, {range(1, 3), elements(?WORKLOADS)}, {live, G, W})},
         {2, ?LET({G, W}, {range(1, 3), elements(?WORKLOADS)}, {quarantined, G, W})},
         {1, ?LET({G, W}, {range(1, 3), elements(?WORKLOADS)}, {stopped, G, W})}
+    ]).
+
+%% A row Root is not running: never started, or stopped.
+resting() ->
+    oneof([
+        {unset, 0, none},
+        ?LET({G, W}, {range(1, 3), elements(?WORKLOADS)}, {stopped, G, W})
     ]).
 
 %% Long runs: a slot takes four answers from its tell to ready.
@@ -309,6 +458,8 @@ start(Row) ->
             root => unknown,
             names => none,
             quarantines => 0,
+            %% Whether this unit ever owned a workload.
+            owned => false,
             published => none
         },
         effects => [],
@@ -390,6 +541,11 @@ input(_Input, #{wrong := [_ | _]} = S) ->
     S;
 input(Input, #{unit := U0, ref := R0, n := N0, effects := Before, seen := Seen} = S) ->
     {_Wake, Effects, U} = chryso_reconciler:step(chryso_slot_unit, Input, U0),
+    Absorbed =
+        case Input of
+            {observed, Obs} -> chryso_slot_unit:observe(Obs, U0);
+            _ -> chryso_slot_unit:event(Input, U0)
+        end,
     {Class, Wanted, R1} = ref(Input, R0),
     Content = ref_row(R1),
     Shown = {Content, still(ref_view(R1))},
@@ -408,8 +564,12 @@ input(Input, #{unit := U0, ref := R0, n := N0, effects := Before, seen := Seen} 
             {_, true, {Content, _}} when not Read -> [view_only];
             _ -> []
         end,
+    Vacated = maps:get(vacated, Content),
     Checks = [
         {commands, [E || E <- Effects, element(1, E) =/= publish], Wanted},
+        {done, chryso_slot_unit:done(U), Vacated},
+        {done_by_a_plan, chryso_slot_unit:done(Absorbed) andalso not chryso_slot_unit:done(U0),
+            false},
         {view, chryso_slot_unit:view(U), ref_view(R)},
         {row, maps:with(maps:keys(Content), chryso_slot_unit:row(U)), Content},
         {rows, rows(Effects, N0, U), Due},
@@ -422,7 +582,9 @@ input(Input, #{unit := U0, ref := R0, n := N0, effects := Before, seen := Seen} 
         n := N0 + length([x || {publish, _, _, _} <- Effects]),
         effects := Before ++ Effects,
         wrong := [{Input, What, Got, Want} || {What, Got, Want} <- Checks, Got =/= Want],
-        seen := Why ++ [Class, {phase, chryso_slot_life:phase(Life)} | Seen]
+        seen :=
+            Why ++ [{vacated, maps:get(owned, R)} || Vacated] ++
+            [Class, {phase, chryso_slot_life:phase(Life)} | Seen]
     }.
 
 %% Whether one row went out, last, current, numbered next, with the view.
@@ -478,7 +640,7 @@ ref({tell, Seq, Want}, #{life := Life, root := Root, names := Names} = R0) ->
     {Inputs, Outcome} = take(Phase, Root, Names, Want),
     R1 =
         case Inputs of
-            [{adopt, _} | _] -> R0#{quarantines := 0};
+            [{adopt, _} | _] -> R0#{quarantines := 0, owned := true};
             _ -> R0
         end,
     R2 = absorb(Inputs, R1),
@@ -560,7 +722,7 @@ ref_view(#{life := L, told := Told, applied := Applied}) ->
 still(#{life := Life} = View) ->
     View#{life := maps:remove(now, Life)}.
 
-ref_row(#{life := L, told := Told, applied := Applied, names := Names, quarantines := Q}) ->
+ref_row(#{life := L, told := Told, applied := Applied, names := Names, quarantines := Q} = R) ->
     #{
         told => Told,
         applied => Applied,
@@ -568,5 +730,12 @@ ref_row(#{life := L, told := Told, applied := Applied, names := Names, quarantin
         owner => chryso_slot_life:owner(L),
         gen => chryso_slot_life:generation(L),
         names => Names,
-        quarantines => Q
+        quarantines => Q,
+        vacated =>
+            Told andalso chryso_slot_life:phase(L) =:= unassigned andalso
+            chryso_slot_life:out(L) =:= none andalso resting(maps:get(root, R))
     }.
+
+%% Root's row as last read: stopped, or never started.
+resting(#{state := State}) -> State =:= stopped orelse State =:= unset;
+resting(_Unread) -> false.

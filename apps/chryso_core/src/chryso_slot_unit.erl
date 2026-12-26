@@ -20,6 +20,12 @@ still holds, makes it own the workload first. A quarantined unit applies a
 release as ended: only a reclaim frees the slot. A `gone` slot applies any
 tell, since nothing more can be done with it.
 
+A unit is vacant once it was told, owns nothing, has no command out and
+last read Root's row stopped. Its row then says `vacated`, and `done/1`
+holds once that row went out: the engine ends the lifecycle there, and the
+slot's tree with it. A new incarnation is never vacant before it is told.
+`wanted/3` says when a slot left that way needs a lifecycle again.
+
 The row's `quarantines` is Root's `lifetime` count at the quarantine that
 ended this binding, 0 before: it only rises, so the admitter blames each
 quarantine once. A row without the count blames nobody.
@@ -29,7 +35,7 @@ Laws in `prop_slot_unit`.
 -behaviour(chryso_reconciler).
 
 -export([init/1, observe/2, event/2, plan/1, report/1, phase/1, kind/1, transitions/0, admit/2]).
--export([row/1, view/1, life/1, told/1, applied/1]).
+-export([row/1, view/1, life/1, told/1, applied/1, done/1, wanted/3]).
 -export_type([model/0, params/0, want/0, row/0, view/0]).
 
 -doc "What the admitter wants of a slot.".
@@ -51,7 +57,9 @@ Laws in `prop_slot_unit`.
     owner := none | term(),
     gen := non_neg_integer(),
     names := none | term(),
-    quarantines := non_neg_integer()
+    quarantines := non_neg_integer(),
+    %% Told, owning nothing, no command out, Root's row stopped.
+    vacated := boolean()
 }.
 
 -doc "The unit.".
@@ -297,8 +305,42 @@ row(#{slot := K, inc := Inc, n := N, told := Told, applied := Applied, life := L
         owner => chryso_slot_life:owner(Life),
         gen => chryso_slot_life:generation(Life),
         names => Names,
-        quarantines => Q
+        quarantines => Q,
+        vacated => vacant(M)
     }.
+
+%% Root's row as last read: a slot never started reads `unset`.
+vacant(#{told := true, read := true, life := Life}) ->
+    chryso_slot_life:phase(Life) =:= unassigned andalso
+        chryso_slot_life:out(Life) =:= none andalso
+        case chryso_slot_life:view(Life) of
+            #{root := #{state := State}} -> State =:= stopped orelse State =:= unset;
+            #{} -> false
+        end;
+vacant(_M) ->
+    false.
+
+-doc """
+Whether the lifecycle may end: the row last published says `vacated`, and
+nothing moved since. The engine asks after performing each plan.
+""".
+-spec done(model()) -> boolean().
+done(#{published := {#{vacated := true}, _View}} = M) ->
+    vacant(M);
+done(_M) ->
+    false.
+
+-doc """
+Whether a slot with no lifecycle running needs one, from its last row, the
+table's number for it and Root's row state. It does not only when the row
+says `vacated`, the table has not moved past it and Root still shows the
+slot stopped.
+""".
+-spec wanted(row() | none, non_neg_integer() | none, atom()) -> boolean().
+wanted(#{vacated := true, applied := Applied}, Seq, Root) ->
+    not ((Seq =:= none orelse Seq =< Applied) andalso (Root =:= stopped orelse Root =:= unset));
+wanted(_Row, _Seq, _Root) ->
+    true.
 
 -doc "The life's view with the gate: the one observation of a unit.".
 -type view() :: #{life := chryso_slot_life:view(), told := boolean(), applied := non_neg_integer()}.
