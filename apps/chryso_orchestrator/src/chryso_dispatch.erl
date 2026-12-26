@@ -431,8 +431,8 @@ perform({hint, K, G}, D) ->
 perform({ack, K, G, Seq}, D) ->
     send(chryso_pool_port:ack_request(K, G, Seq), {acked, K, G}, D);
 perform({drained, K, G}, D) ->
-    %% The drain's gate opened: tell the slot lifecycle, without waiting.
-    send({chryso_pool_fleet, {intent, {drain_complete, K, G}}}, {drained, K, G}, D);
+    %% The drain's gate opened: tell the slot's lifecycle, without waiting.
+    send({chryso_slots:life(K), {intent, {drain_complete, G}}}, {drained, K, G}, D);
 perform({settle_read, K, G}, D) ->
     send(chryso_pool_port:completions_request(), {settle_read, K, G}, D);
 perform({settled, K, G}, #{settles := Settles} = D) ->

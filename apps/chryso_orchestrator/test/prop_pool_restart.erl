@@ -8,14 +8,14 @@ the third.
 - **T1**: a liveness controller's crash renews it alone, and four in a row
   leave its tree standing. A slot tree's end renews that tree, its
   lifecycle and its controller alone.
-- **T2**: a lifecycle's crash renews it alone, at a higher incarnation, and
-  moves no generation.
+- **T2**: a lifecycle's crash renews it alone, at a higher incarnation; its
+  slot comes back ready at a newer generation and no other generation moves.
 - **T3**: four lifecycle crashes of one slot within 10 s end that slot's
   tree alone, the operator brings it back, and the pool stays up.
 - **T4**: a dispatcher crash keeps the port, the status process, every
   slot's processes, the fleet and every generation.
-- **T5**: a fleet crash keeps the port, the status process and every slot's
-  processes, and readies every slot at a newer generation.
+- **T5**: a fleet crash keeps the port, the status process, every slot's
+  processes and every generation.
 - **T6**: a keeper, operator or sampler supervisor crash keeps everything
   started before it and every generation.
 - **T7**: a port crash renews everything, a status crash everything but
@@ -24,6 +24,7 @@ the third.
   with reason `shutdown`, and every process under it. Three do not.
 - **T9**: a killed supervisor costs the pool one restart and no slot a
   crash, even while the children it left still hold their names (S47).
+- **T10**: no crash changes the admitter's table.
 
 - **I1**: an `ok` answer carries its own request's result, whatever a
   dispatcher that ended left in the journal (`one_request_per_id` in
@@ -40,14 +41,15 @@ kills spanning under 10 s and none between 10 and 11 s.
 | the slot trees after the fleet | prop_a_crash_touches_only_what_follows_it (T5) |
 | the keeper and operator ahead of the fleet | prop_a_crash_touches_only_what_follows_it (T6) |
 | the dispatcher ahead of the fleet | prop_a_crash_touches_only_what_follows_it (T4) |
-| a restarted fleet not adopting its slots | prop_a_crash_touches_only_what_follows_it (T5) |
+| the admitter's table not recalled | prop_a_crash_touches_only_what_follows_it (T10) |
 | slot trees `transient` under their supervisor | prop_a_crash_touches_only_what_follows_it (T1) |
 | the liveness controller `permanent` in its tree | prop_a_liveness_loop_keeps_its_tree (T1) |
 | the lifecycle `temporary` in its tree | prop_a_crash_touches_only_what_follows_it (T2) |
 | the lifecycle restarted at its old incarnation | prop_a_crash_touches_only_what_follows_it (T2) |
+| a lifecycle that commits at the generation it saw | prop_a_crash_touches_only_what_follows_it (T2) |
 | a slot tree's intensity 4 | prop_a_lifecycle_loop_ends_its_tree_alone (T3) |
 | the status process after the slot trees | prop_each_own_child_renews_what_follows_it (T7) |
-| a lifecycle that plans before it is told | every property but the reach law: it stops slots it does not own (Q4) |
+| a lifecycle that plans before it is told | not here: the kept table names the same owner, so its early STOP is the one the tell leads to. `chryso_slot_unit_adapter_tests:an_untold_unit_leaves_a_live_worker_alone` and `prop_slot_unit` (Q4) |
 | the pool's intensity 4 | prop_the_fourth_crash_stops_the_pool (T8) |
 | the pool's intensity 2 | prop_the_fourth_crash_stops_the_pool (T8) |
 | `chryso_metrics_sup` not reaping | prop_a_killed_supervisor_costs_one_restart (T9) |
@@ -118,7 +120,7 @@ prop_every_victim_is_reached() ->
             vector(200, victims()),
             begin
                 Seen = lists:usort(lists:append([reached(R) || R <- Runs])),
-                Want = lists:usort([after_fleet | [side(V) || V <- watched(), V =/= sampler(V)]]),
+                Want = lists:usort([after_newer | [side(V) || V <- watched(), V =/= sampler(V)]]),
                 ?WHENFAIL(io:format("missing ~0p~n", [Want -- Seen]), Want -- Seen =:= [])
             end
         )
@@ -266,11 +268,12 @@ side(Own) -> Own.
 sampler(V) when V =:= chryso_metrics; V =:= chryso_metrics_retrying -> V;
 sampler(_) -> none.
 
-%% `after_fleet`: a victim that keeps the fleet, struck after one that
-%% renewed it.
+%% `after_newer`: a victim that keeps every lifecycle, struck after one
+%% that renewed some.
 reached(Victims) ->
-    After = lists:dropwhile(fun(V) -> not newer(V) end, Victims),
-    [after_fleet || lists:any(fun(V) -> not newer(V) end, After)] ++ [side(V) || V <- Victims].
+    After = lists:dropwhile(fun(V) -> newer(V) =:= [] end, Victims),
+    [after_newer || lists:any(fun(V) -> newer(V) =:= [] end, After)] ++
+        [side(V) || V <- Victims].
 
 %% --- the laws' table --------------------------------------------------------------
 
@@ -299,9 +302,11 @@ renewed(Own) ->
             V <- [{tree, K}, {life, K}, {slot, K}]
         ].
 
-%% A restarted fleet readies every slot at a newer generation.
+%% The slots a kill readies at a newer generation: those whose lifecycle
+%% it renews.
 newer(Victim) ->
-    lists:member(chryso_pool_fleet, renewed(Victim)).
+    Renewed = renewed(Victim),
+    [K || K <- ?SLOTS, lists:member({life, K}, Renewed)].
 
 watched() ->
     ?OWN ++
@@ -526,12 +531,14 @@ allowed(_When, P, {ok, P}) -> true;
 allowed(old, _P, {error, down}) -> true;
 allowed(_When, _P, _A) -> false.
 
-%% Every watched process runs, what the kill renews is new, and every slot
-%% is ready, at a newer generation after a fleet restart.
+%% Every watched process runs, what the kill renews is new, the admitter
+%% answers, and every slot is ready, at a newer generation where its
+%% lifecycle was renewed.
 settled(Victim, Before, Now) ->
     lists:all(fun(V) -> is_pid(maps:get(V, Now)) end, watched()) andalso
         stale(Victim, Before, Now) =:= [] andalso
         lists:all(fun is_integer/1, maps:values(maps:get(incs, Now))) andalso
+        is_map(maps:get(table, Now)) andalso
         generations(newer(Victim), Before, Now) =:= [] andalso
         lists:all(fun({_, P, _}) -> P =:= ready end, maps:get(slots, Now)).
 
@@ -541,7 +548,10 @@ judge(Victim, Before, After) ->
         {kept, V, maps:get(V, Before), maps:get(V, After)}
      || V <- watched(), not lists:member(V, Renewed), maps:get(V, Before) =/= maps:get(V, After)
     ] ++ stale(Victim, Before, After) ++ generations(newer(Victim), Before, After) ++
-        incarnations(Renewed, Before, After).
+        incarnations(Renewed, Before, After) ++ tables(Before, After).
+
+tables(#{table := Was}, #{table := Now}) ->
+    [{table, Was, Now} || Was =/= Now].
 
 %% A renewed lifecycle's rows outrank the ones it published before, and a
 %% kept lifecycle's incarnation is the one it had.
@@ -562,22 +572,27 @@ stale(Victim, Before, After) ->
         not is_pid(maps:get(V, After)) orelse maps:get(V, After) =:= maps:get(V, Before)
     ].
 
-generations(false, #{slots := Was}, #{slots := Now}) ->
-    [{slots, Was, Now} || Was =/= Now];
-generations(true, #{slots := Was}, #{slots := Now}) ->
-    Older = [
+%% A slot in `Newer` is ready above the generation it had; any other is as
+%% it was.
+generations(Newer, #{slots := Was}, #{slots := Now}) ->
+    Moved = [
         {K, P, G}
-     || {{K, _, G0}, {K, P, G}} <- lists:zip(Was, Now),
-        P =/= ready orelse not is_integer(G) orelse G =< G0
+     || {{K, P0, G0}, {K, P, G}} <- lists:zip(Was, Now),
+        not moved(lists:member(K, Newer), {P0, G0}, {P, G})
     ],
-    [{slots, Was, Now} || Older =/= []].
+    [{slots, Newer, Was, Now} || Moved =/= []].
 
-%% One observation: every watched name resolved once, and the fleet's view.
+moved(true, {_, G0}, {P, G}) -> P =:= ready andalso is_integer(G) andalso G > G0;
+moved(false, Was, Now) -> Was =:= Now.
+
+%% One observation: every watched name resolved once, each slot's view and
+%% the admitter's table.
 seen() ->
     Fleet = fleet(),
     Rows = rows(),
     Pids = #{V => pid(V) || V <- watched()},
     Pids#{
+        table => table(),
         incs =>
             #{
                 K =>
@@ -620,11 +635,18 @@ rows() ->
         unknown -> #{}
     end.
 
-%% The fleet may be between incarnations.
+%% Each slot's view; none while the status process is away.
 fleet() ->
-    case whereis(chryso_pool_fleet) of
-        undefined -> #{};
-        _ -> chryso_slots:fleet()
+    case chryso_slots:fleet() of
+        Views when is_map(Views) -> Views;
+        unknown -> #{}
+    end.
+
+%% The admitter's table, or `unknown` while it is away.
+table() ->
+    case chryso_controller:ask(chryso_pool_fleet, model, 2000) of
+        {reply, Model} -> chryso_pool_admit:table(Model);
+        unknown -> unknown
     end.
 
 setup() ->
@@ -644,8 +666,8 @@ setup() ->
     ok = until(fun() -> lists:all(fun(V) -> is_pid(pid(V)) end, watched()) end),
     ok = until(fun() -> map_size(rows()) =:= length(?SLOTS) end).
 
-%% The fleet has absorbed a read taken from here on, so what a crash made
-%% it do shows. `down` when it is not there to ask.
+%% The admitter has absorbed a read taken from here on, so what a crash
+%% made it tell shows. `down` when it is not there to ask.
 absorbed() ->
     case raises:outcome(fun() -> chryso_controller:scan(chryso_pool_fleet, 2000) end) of
         {returned, ok} -> ok;
@@ -658,7 +680,8 @@ fed() ->
     N.
 
 %% By name, so a setup that raised part way is cleaned up as well. The
-%% dispatcher's handle goes too: the application's `stop/1` never runs here.
+%% dispatcher's handle and the admitter's table go too: the application's
+%% `stop/1` never runs here.
 cleanup() ->
     _ = [
         begin
@@ -672,6 +695,7 @@ cleanup() ->
     ],
     _ = [kill(Root) || Root <- [whereis(chryso_root_port)], is_pid(Root)],
     _ = persistent_term:erase({chryso_dispatch, handle}),
+    ok = pool_test_config:forget(),
     ok = chryso_fake_pool:stop().
 
 config() ->

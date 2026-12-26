@@ -9,7 +9,9 @@ and each kill restarts only what the supervision boundaries say.
 |---|---|
 | the keeper not starting a slot's tree before its controller | `prop_pool_restart` (T3): an ended tree never comes back |
 | a registered name missing from the `.app.src` | every_registered_name_is_declared |
-| a slot tree started without its lifecycle | every_tree_runs_an_untold_lifecycle |
+| a slot tree started without its lifecycle | every_tree_runs_a_told_lifecycle |
+| a pool whose admitter tells nobody | every_tree_runs_a_told_lifecycle |
+| an admitter whose start waits for the slots (W68) | a_crash_looping_pool_stops_the_tree |
 | the status process after the slot trees | the_pool_starts_in_this_order_test |
 | the keeper ahead of the slot trees in the pool | the_pool_starts_in_this_order_test |
 | the pool supervisor `one_for_all` | a_killed_keeper_leaves_the_controllers_running |
@@ -56,7 +58,7 @@ and each kill restarts only what the supervision boundaries say.
 slots_test_() ->
     {foreach, fun setup/0, fun cleanup/1, [
         fun the_operator_keeps_one_controller_per_slot/1,
-        fun every_tree_runs_an_untold_lifecycle/1,
+        fun every_tree_runs_a_told_lifecycle/1,
         fun every_registered_name_is_declared/1,
         fun a_wanted_idle_slot_is_deployed/1,
         fun a_stall_turns_hung/1,
@@ -87,6 +89,7 @@ cleanup(Sup) ->
         {'DOWN', Ref, process, Sup, _} -> ok
     end,
     [persistent_term:erase({chryso_slots, want, K}) || K <- [0, 1, 2]],
+    ok = pool_test_config:forget(),
     ok = chryso_fake_pool:stop(),
     chryso_fake_root:stop().
 
@@ -103,14 +106,14 @@ the_operator_keeps_one_controller_per_slot(_) ->
         ?_assertEqual(lists:sort(Trees), lists:sort(slot_trees:trees()))
     ].
 
-%% Each tree runs its slot's lifecycle, which publishes its row untold. No
-%% slot is live here, so Q4 has nothing to refuse: `prop_pool_restart` kills
-%% a lifecycle that plans untold.
-every_tree_runs_an_untold_lifecycle(_) ->
+%% Each tree runs its slot's lifecycle, and the admitter tells each one its
+%% entry: with nothing assigned every slot is told `free`, applies it and
+%% commands nothing.
+every_tree_runs_a_told_lifecycle(_) ->
     Lives = [whereis(chryso_slots:life(K)) || K <- [0, 1, 2]],
-    Rows = until(fun() ->
+    Told = until(fun() ->
         case chryso_slot_status:rows() of
-            #{0 := _, 1 := _, 2 := _} -> true;
+            #{0 := #{applied := 1}, 1 := #{applied := 1}, 2 := #{applied := 1}} -> true;
             _ -> false
         end
     end),
@@ -121,12 +124,16 @@ every_tree_runs_an_untold_lifecycle(_) ->
     [
         ?_assert(lists:all(fun is_pid/1, Lives)),
         ?_assertEqual(lists:sort(Lives), lists:sort(slot_trees:lifecycles())),
-        ?_assertEqual(ok, Rows),
+        ?_assertEqual(ok, Told),
         ?_assertEqual(
-            [false, false, false], [
-                maps:get(told, R)
+            [{true, unassigned, none}, {true, unassigned, none}, {true, unassigned, none}], [
+                {maps:get(told, R), maps:get(phase, R), maps:get(owner, R)}
              || R <- maps:values(chryso_slot_status:rows())
             ]
+        ),
+        ?_assertEqual(
+            #{0 => {1, free}, 1 => {1, free}, 2 => {1, free}},
+            chryso_pool_admit:table(chryso_controller:model(chryso_pool_fleet, 5000))
         ),
         ?_assertEqual([0, 0, 0], Decided)
     ].

@@ -361,6 +361,7 @@ stop(_Sup) ->
     end,
     ok = chryso_fake_pool:stop(),
     ok = chryso_fake_root:stop(),
+    ok = pool_test_config:forget(),
     erase_wants().
 
 erase_wants() ->

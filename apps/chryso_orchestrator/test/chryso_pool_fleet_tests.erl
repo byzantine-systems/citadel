@@ -19,6 +19,7 @@ slot: what `admit/1` waits for, and that each wait ends.
 | Planted defect | Caught by |
 |---|---|
 | a refusal never asked again | the_first_assign_waits_for_its_slot |
+| who is unheard read after the refusal (W68's first fix) | the_first_assign_after_a_start_is_placed |
 | a refusal asked again at once, not when heard | the_first_assign_waits_for_its_slot |
 | a slot with no lifecycle waited for | a_slot_with_no_lifecycle_is_not_waited_for |
 | a refusal that waits with every slot heard | a_refusal_waits_for_nothing |
@@ -59,6 +60,39 @@ held_test_() ->
     {timeout, 30,
         {setup, fun setup/0, fun slot_split_rig:stop/1,
             fun a_held_lifecycle_delays_no_refusal_past_the_bound/1}}.
+
+%% Fifteen fresh pools under their supervisor, each asked as soon as it is
+%% up: the lifecycles are being heard while the assign is decided, and every
+%% one is placed on a slot of its class (W69: not always the lowest).
+first_assign_test_() ->
+    {timeout, 60, fun the_first_assign_after_a_start_is_placed/0}.
+
+the_first_assign_after_a_start_is_placed() ->
+    Replies = [fresh_pool_assign() || _ <- lists:seq(1, 15)],
+    ?assertEqual([], [R || R <- Replies, R =/= {assigned, 0}, R =/= {assigned, 1}]).
+
+fresh_pool_assign() ->
+    persistent_term:put({pool_root_bridge, child_base}, 6),
+    {ok, _} = chryso_fake_pool:start(#{classes => [0, 0, 1], child_base => 6}),
+    {ok, _} = application:ensure_all_started(telemetry),
+    {ok, Root} = chryso_root_port:start_link(pool_root_bridge),
+    {ok, Pool} = chryso_pool_sup:start_link(slot_split_rig:config()),
+    [unlink(P) || P <- [Root, Pool]],
+    try
+        ok = until(fun chryso_fake_pool:held/0),
+        [ok = chryso_fake_pool:stop_row(K) || K <- [0, 1, 2]],
+        chryso_pool_fleet:admit({assign, 9, 0})
+    after
+        Ref = monitor(process, Pool),
+        exit(Pool, shutdown),
+        receive
+            {'DOWN', Ref, process, Pool, _} -> ok
+        end,
+        kill(Root),
+        _ = persistent_term:erase({chryso_dispatch, handle}),
+        ok = pool_test_config:forget(),
+        ok = chryso_fake_pool:stop()
+    end.
 
 the_start_waits_for_nobody(_) ->
     Holders = [hold(chryso_slots:life(K)) || K <- [0, 1, 2]],

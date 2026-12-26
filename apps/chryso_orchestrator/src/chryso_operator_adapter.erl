@@ -2,9 +2,9 @@
 -moduledoc """
 The `chryso_controller_adapter` of the pool operator (`chryso_pool_set`):
 it reads children, crashes and verdicts from `chryso_slot_keeper` and asks
-the keeper to start controllers. A hung slot is reported to the slot lifecycle
-(`chryso_pool_fleet`) as the intent `{hung, K, G}`. Its answer feeds nothing: the
-next reading shows whether the slot still hangs.
+the keeper to start controllers. A hung slot is reported to that slot's
+lifecycle (`chryso_slots:life(K)`) as the intent `{hung, G}`. Its answer
+feeds nothing: the next reading shows whether the slot still hangs.
 
 The keeper reports crashes as ages, placed here on the operator's clock
 (`Now - Age`). Every read carries every crash the keeper kept, as
@@ -55,7 +55,7 @@ observation(lost, N, _Now, _Params) ->
 perform({start_child, K, Ref}, _Deadlines, _Params) ->
     {request, Ref, chryso_slot_keeper:start_request(K)};
 perform({report_hung, K, Ref, G}, _Deadlines, _Params) ->
-    {request, Ref, {chryso_pool_fleet, {intent, {hung, K, G}}}}.
+    {request, Ref, {chryso_slots:life(K), {intent, {hung, G}}}}.
 
 -doc false.
 -spec outcome(chryso_pool_set:effect(), term(), non_neg_integer(), map()) ->

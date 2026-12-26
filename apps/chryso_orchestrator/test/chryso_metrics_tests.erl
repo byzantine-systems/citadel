@@ -1,7 +1,7 @@
 -module(chryso_metrics_tests).
 -moduledoc """
 The sampler's process (`chryso_metrics`) against fake servers: a port that
-answers a snapshot, a fleet that answers a real `chryso_slot_fleet` model,
+answers a snapshot, a status process that answers real `chryso_slot_unit` views,
 and a dispatcher that answers stats. Each fake is a registered process that
 answers calls from a fun, or never (a hung server).
 
@@ -93,29 +93,29 @@ snapshot() ->
         ]
     }.
 
-fleet_model() ->
-    {ok, M} = chryso_slot_fleet:init(#{
-        classes => ?CLASSES,
-        poison_budget => 2,
-        life => #{
-            start_deadline_ms => 400,
-            drain_deadline_ms => 30000,
-            settle_deadline_ms => 5000,
-            command_ms => 30,
-            backoff => #{
-                first_ms => 10,
-                cap_ms => 1000,
-                jitter => equal,
-                clear_ms => infinity,
-                budget => 3,
-                window_ms => 100000,
-                reset_on_success => false,
-                seed => 7
-            }
-        },
-        budgets => [#{limit => {count, 1}, window => always}]
-    }),
-    M.
+%% What `chryso_slot_status` answers to `views`: each slot's unit view.
+fleet_views() ->
+    Life = #{
+        start_deadline_ms => 400,
+        drain_deadline_ms => 30000,
+        settle_deadline_ms => 5000,
+        command_ms => 30,
+        backoff => #{
+            first_ms => 10,
+            cap_ms => 1000,
+            jitter => equal,
+            clear_ms => infinity,
+            budget => 3,
+            window_ms => 100000,
+            reset_on_success => false,
+            seed => 7
+        }
+    },
+    #{
+        K => chryso_slot_unit:view(M)
+     || K <- [0, 1, 2],
+        {ok, M} <- [chryso_slot_unit:init(#{slot => K, inc => 1, life => Life})]
+    }.
 
 stats() ->
     #{
@@ -130,7 +130,7 @@ fakes(Overrides) ->
     Answers = maps:merge(
         #{
             ?SNAP => fun(snapshot) -> snapshot() end,
-            ?FLEET => fun(model) -> fleet_model() end,
+            ?FLEET => fun(views) -> fleet_views() end,
             ?DISPATCH => fun(stats) -> stats() end
         },
         Overrides
@@ -242,7 +242,7 @@ a_gone_server_is_unreadable(_) ->
 %% A hung fleet: the sampler still answers calls at once, and the read
 %% completes at the next tick with the fleet's samples unreadable.
 a_hung_server_never_blocks_the_sampler(_) ->
-    Fakes = fakes(#{?FLEET => fun(model) -> hang end}),
+    Fakes = fakes(#{?FLEET => fun(views) -> hang end}),
     S = start(#{period_ms => 100}),
     T0 = erlang:monotonic_time(millisecond),
     none = chryso_metrics:latest(),

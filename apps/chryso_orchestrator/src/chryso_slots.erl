@@ -7,6 +7,12 @@ liveness controller (`chryso_slot_live` on `chryso_controller`, through
 (`chryso_pool_set` through `chryso_operator_adapter`) is registered as
 `chryso_pool_operator` and keeps one controller running per slot.
 
+A slot's lifecycle (`chryso_slot_unit` on the engine) is registered as
+`life(K)` in the same tree. The admitter (`chryso_pool_fleet`) says which
+workload each slot is for: `assign/2`, `release/1`, `reclaim/1` and
+`pardon/1` are its admissions. `fleet/0` and `ready_routes/1` read what the
+lifecycles published to `chryso_slot_status`.
+
 `deployed(K, G)` is the one readiness predicate: slot `K` is deployed at
 generation `G` when its `ready` condition is true at `G` (initialized at `G`
 and live). Everything that routes work to a slot asks this, never a phase.
@@ -23,7 +29,6 @@ slot index is below 63 (`slot()`), and any other raises.
 -export_type([config/0, fleet_config/0, slot/0]).
 
 -define(OPERATOR, chryso_pool_operator).
--define(FLEET, chryso_pool_fleet).
 %% How long one START, STOP or commit may take before its outcome is
 %% settled by the next snapshot.
 -define(COMMAND_MS, 2000).
@@ -230,17 +235,18 @@ unassigned slot of `Class`: `{assigned, K}`, or `{error, no_slot | conflict
 | poisoned}`, the last once `Ref`'s slots were quarantined the poison
 budget's times (`pardon/1` lifts it).
 The slot is ready only once Root runs it and its worker reports the
-identity committed for it (`fleet/0` shows when).
+identity committed for it (`fleet/0` shows when). An admission answers once
+its slot's published row shows it, or after 2 s (`chryso_pool_fleet`).
 """.
 -spec assign(Ref :: non_neg_integer(), Class :: non_neg_integer()) ->
     {assigned, non_neg_integer()} | {error, atom()}.
 assign(Ref, Class) ->
-    chryso_controller:intent(?FLEET, {assign, Ref, Class}, ?TIMEOUT).
+    chryso_pool_fleet:admit({assign, Ref, Class}).
 
 -doc "Release workload `Ref`'s slot to draining, within the disruption budget.".
 -spec release(Ref :: non_neg_integer()) -> {released, non_neg_integer()} | {error, atom()}.
 release(Ref) ->
-    chryso_controller:intent(?FLEET, {release, Ref}, ?TIMEOUT).
+    chryso_pool_fleet:admit({release, Ref}).
 
 -doc """
 Return quarantined slot `K` to unassigned: RECLAIM_SLOT goes to Root, and
@@ -248,43 +254,61 @@ the slot is unassigned once Root's row shows it stopped.
 """.
 -spec reclaim(K :: non_neg_integer()) -> {reclaimed, non_neg_integer()} | {error, atom()}.
 reclaim(K) ->
-    chryso_controller:intent(?FLEET, {reclaim, K}, ?TIMEOUT).
+    chryso_pool_fleet:admit({reclaim, K}).
 
 -doc "Clear workload `Ref`'s quarantine tally, so it may be assigned again.".
 -spec pardon(Ref :: non_neg_integer()) -> pardoned | {error, atom()}.
 pardon(Ref) ->
-    chryso_controller:intent(?FLEET, {pardon, Ref}, ?TIMEOUT).
-
--doc "Every slot's lifecycle view, or `unknown` when the fleet is down.".
--spec fleet() -> #{non_neg_integer() => map()} | unknown.
-fleet() ->
-    case chryso_controller:ask(?FLEET, model, ?TIMEOUT) of
-        {reply, Model} -> chryso_slot_fleet:view(Model);
-        unknown -> unknown
-    end.
-
--doc "Refold the fleet's decision log through its pure step.".
--spec fleet_replay() -> term().
-fleet_replay() ->
-    chryso_controller:replay(?FLEET, ?TIMEOUT).
+    chryso_pool_fleet:admit({pardon, Ref}).
 
 -doc """
-The slots the lifecycle has ready, as `chryso_route` routes them, given
-each slot's class: none when the fleet is down.
+The lifecycle view of every slot that published one, or `unknown` when the
+status process is down. A slot whose lifecycle is down is left out.
+""".
+-spec fleet() -> #{non_neg_integer() => map()} | unknown.
+fleet() ->
+    case chryso_slot_status:views() of
+        unknown -> unknown;
+        Views -> #{K => Life || K := #{life := Life} <- Views}
+    end.
+
+-doc """
+Refold the admitter's decision log and that of every lifecycle with a
+published row through their pure steps: `match`, or the first that differs
+with its name. Exits when one of them is down.
+""".
+-spec fleet_replay() -> match | {atom(), term()}.
+fleet_replay() ->
+    case chryso_slot_status:rows() of
+        unknown ->
+            {chryso_slot_status, unknown};
+        Rows ->
+            replays([chryso_pool_fleet | [life(K) || K <- lists:sort(maps:keys(Rows))]])
+    end.
+
+-spec replays([atom()]) -> match | {atom(), term()}.
+replays([]) ->
+    match;
+replays([Name | Rest]) ->
+    case chryso_controller:replay(Name, ?TIMEOUT) of
+        match -> replays(Rest);
+        Differs -> {Name, Differs}
+    end.
+
+-doc """
+The slots whose published row is ready, as `chryso_route` routes them, given
+each slot's class: none when the status process is down.
 """.
 -spec ready_routes(Classes :: [non_neg_integer()]) -> [chryso_route:route()].
 ready_routes(Classes) ->
-    case report(?FLEET) of
-        #{conditions := Conds} ->
+    case chryso_slot_status:routes() of
+        unknown ->
+            [];
+        Routes ->
             lists:sort([
                 #{slot => K, class => lists:nth(K + 1, Classes), generation => G}
-             || K := C <- Conds,
-                is_integer(K),
-                #{status := true, observed_generation := G} <- [chryso_cond:get(ready, C)],
-                G > 0
-            ]);
-        unknown ->
-            []
+             || {K, G} <- Routes, G > 0
+            ])
     end.
 
 -doc """

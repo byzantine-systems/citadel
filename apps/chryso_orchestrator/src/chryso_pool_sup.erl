@@ -7,13 +7,12 @@ follows it:
 2. `chryso_slot_status`, each slot's newest published row and view.
 3. `chryso_slot_tree_sup`, one tree per slot (`chryso_slot_tree`) holding
    that slot's processes: its lifecycle and its liveness controller.
-4. `chryso_pool_fleet`, the slot lifecycle (`chryso_slot_fleet`): which
-   workload runs where, committed and started through the ports.
-5. `chryso_dispatch`, which routes work to the slots the lifecycle has
-   ready.
+4. `chryso_pool_fleet`, the admitter (`chryso_pool_admit`): which workload
+   each slot is for, kept in its table and told to the slot's lifecycle.
+5. `chryso_dispatch`, which routes work to the slots whose rows are ready.
 6. `chryso_slot_keeper`, which starts and watches the trees' controllers.
 7. `chryso_pool_operator`, which keeps one controller per slot through the
-   keeper and reports a hung slot to the fleet by name.
+   keeper and reports a hung slot to that slot's lifecycle.
 8. `chryso_metrics_sup`, which keeps `chryso_metrics`, the sampler (B6.11),
    and keeps its crashes out of this supervisor's intensity.
 
@@ -24,10 +23,13 @@ supervisor's (W48). The status process is ahead of the trees: a row is
 never published to a process younger than its writer. The four after the
 trees keep the order they had.
 
-Each tree's lifecycle (`chryso_slot_unit`) reads its slot and publishes
-its row, and commands nothing: nobody tells it yet, and the fleet is still
-the one lifecycle that acts. A restarted fleet adopts every slot by STOP
-and a newer generation. Laws T1 to T9 in `prop_pool_restart`.
+Each tree's lifecycle (`chryso_slot_unit`) commits, starts and stops its
+own slot once the admitter told it what the slot is for. The admitter's
+table is kept (`{chryso_slots, table}`), so a restarted admitter recalls it
+and tells nobody whose row already applied its entry: a fleet or dispatcher
+crash moves no slot's generation. The order of the four after the trees is
+not a restart dependency: routes, views and rows come from the status
+process. Laws T1 to T10 and Q5 in `prop_pool_restart`.
 """.
 -behaviour(supervisor).
 
@@ -75,9 +77,7 @@ init(#{device := Device, layout := Layout} = Config) ->
         #{
             id => chryso_pool_fleet,
             start =>
-                {chryso_controller, start_link, [
-                    chryso_pool_fleet, chryso_slots:fleet_spec(Config)
-                ]},
+                {chryso_pool_fleet, start_link, [chryso_slots:admit_spec(Config)]},
             shutdown => 2000
         },
         #{
