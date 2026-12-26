@@ -68,6 +68,7 @@ notification, which only a later wake (a tick's hint) recovers.
 
 -export([read_pool/0, read_root/0, open_cmd/0, call/2, close/1]).
 -export([start/1, stop/0, want/3, mode/2, corrupt_identity/1, near_exhaustion/1]).
+-export([hold_commits/0]).
 -export([drop_next/0, busy_next/0, held/0, bumps/0, round/1]).
 -export([stop_row/1, quarantine/1, start/2, wake_mode/2, wakes/1, queued/2]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
@@ -98,6 +99,9 @@ mode(K, Mode) -> gen_server:call(?NAME, {mode, K, Mode}).
 corrupt_identity(K) -> gen_server:call(?NAME, {corrupt, K}).
 %% The round word one bump short of exhaustion.
 near_exhaustion(K) -> gen_server:call(?NAME, {near, K}).
+%% From here on every commit is refused `not_stopped`: only `want/3` writes an
+%% identity.
+hold_commits() -> gen_server:call(?NAME, hold_commits).
 drop_next() -> gen_server:call(?NAME, drop_next).
 busy_next() -> gen_server:call(?NAME, busy_next).
 held() -> gen_server:call(?NAME, held).
@@ -138,6 +142,7 @@ init(#{classes := Classes, child_base := Base}) ->
         drop => false,
         busy => false,
         held => none,
+        commits => true,
         bumps => #{}
     }}.
 
@@ -274,6 +279,8 @@ handle_call(drop_next, _From, S) ->
     {reply, ok, S#{drop := true}};
 handle_call(busy_next, _From, S) ->
     {reply, ok, S#{busy := true}};
+handle_call(hold_commits, _From, S) ->
+    {reply, ok, S#{commits := false}};
 handle_call(held, _From, #{held := H} = S) ->
     {reply, H =/= none, S};
 handle_call(bumps, _From, #{bumps := B} = S) ->
@@ -294,7 +301,7 @@ command(?CHRYSO_POOL_OP_BUMP_ROUND, K, G, _Body, Now, S) ->
     {Result, Round, Ticks, 0, S1};
 command(_Op, K, _G, _Body, _Now, #{slots := Slots} = S) when not is_map_key(K, Slots) ->
     {bad_slot, 0, 0, 0, S};
-command(?CHRYSO_POOL_OP_COMMIT_IDENTITY, K, G, Body, _Now, #{slots := Slots} = S) ->
+command(?CHRYSO_POOL_OP_COMMIT_IDENTITY, K, G, Body, _Now, #{slots := Slots, commits := Taken} = S) ->
     #{K := #{identity := Identity, row := {RowState, RowGen}} = Slot} = Slots,
     PageGen =
         case Identity of
@@ -303,7 +310,7 @@ command(?CHRYSO_POOL_OP_COMMIT_IDENTITY, K, G, Body, _Now, #{slots := Slots} = S
         end,
     #{workload_ref := Ref} = chryso_abi_codec:pool_commit_body_from_binary(Body),
     if
-        RowState =/= stopped ->
+        RowState =/= stopped; not Taken ->
             {not_stopped, 0, 0, 0, S};
         G =< PageGen; G =< RowGen ->
             {stale, 0, 0, 0, S};

@@ -343,6 +343,9 @@ start() ->
     {ok, _} = chryso_fake_pool:start(?LAYOUT),
     %% The dispatcher emits telemetry events (B6.11).
     {ok, _} = application:ensure_all_started(telemetry),
+    %% An owned slot never vacates, so every slot keeps its controller.
+    ok = pool_test_config:own(?SLOTS),
+    ok = chryso_fake_pool:hold_commits(),
     {ok, Sup} = chryso_orchestrator_sup:start_link(chryso_fake_root, ?DRIVERS, ?POOL),
     unlink(Sup),
     ok = until(fun() -> length(children()) =:= length(?SLOTS) end),

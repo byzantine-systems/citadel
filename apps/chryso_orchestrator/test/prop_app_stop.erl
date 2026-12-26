@@ -92,6 +92,8 @@ start() ->
     {ok, _} = chryso_fake_root:start(),
     {ok, _} = chryso_fake_pool:start(maps:get(layout, pool())),
     {ok, _} = application:ensure_all_started(telemetry),
+    ok = pool_test_config:own(?SLOTS),
+    ok = chryso_fake_pool:hold_commits(),
     {ok, Sup} = chryso_orchestrator_sup:start_link(chryso_fake_root, ?DRIVERS, pool()),
     unlink(Sup),
     ok = chryso_root_port:sync(1000),
