@@ -2,8 +2,8 @@
 -moduledoc """
 A `chryso_root_device` over `chryso_fake_pool`'s Root rows, for tests that
 run the slot lifecycle end to end. Root's page is the fake pool's, and a
-`START_SLOT` or `STOP_CHILD` moves the fake's row (`start/2` and
-`stop_row/1`) and answers `ok`. Every other command is refused. The fence
+`START_SLOT`, `STOP_CHILD` or `RECLAIM_SLOT` moves the fake's row (`start/2`
+and `stop_row/1`) and answers `ok`. Every other command is refused. The fence
 is not judged: the fake pool's own laws cover the device, and this module
 only closes the loop between the lifecycle's two ports.
 
@@ -37,6 +37,9 @@ call(bridge, Command) ->
         case Op of
             ?CHRYSO_PP_OPCODE_START_SLOT ->
                 ok = chryso_fake_pool:start(K, Gen),
+                ?CHRYSO_CTL_RESULT_OK;
+            ?CHRYSO_PP_OPCODE_RECLAIM_SLOT ->
+                ok = chryso_fake_pool:stop_row(K),
                 ?CHRYSO_CTL_RESULT_OK;
             ?CHRYSO_PP_OPCODE_STOP_CHILD ->
                 ok = chryso_fake_pool:stop_row(K),

@@ -69,7 +69,7 @@ notification, which only a later wake (a tick's hint) recovers.
 -export([read_pool/0, read_root/0, open_cmd/0, call/2, close/1]).
 -export([start/1, stop/0, want/3, mode/2, corrupt_identity/1, near_exhaustion/1]).
 -export([drop_next/0, busy_next/0, held/0, bumps/0, round/1]).
--export([stop_row/1, start/2, wake_mode/2, wakes/1, queued/2]).
+-export([stop_row/1, quarantine/1, start/2, wake_mode/2, wakes/1, queued/2]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
 
@@ -106,6 +106,8 @@ bumps() -> gen_server:call(?NAME, bumps).
 round(K) -> gen_server:call(?NAME, {round, K}).
 %% Root's row for slot K stopped at its generation, as Root holds a slot.
 stop_row(K) -> gen_server:call(?NAME, {stop_row, K}).
+%% Root quarantines the slot: its lifetime count rises, as in root's `slot_step`.
+quarantine(K) -> gen_server:call(?NAME, {quarantine, K}).
 %% START_SLOT at generation G: the row goes live and the worker comes up
 %% ready at G with an empty completion journal.
 start(K, G) -> gen_server:call(?NAME, {start, K, G}).
@@ -145,6 +147,7 @@ slot(Class) ->
         identity => none,
         mode => idle,
         row => {unset, 0},
+        lifetime => 0,
         worker => none,
         requests => none,
         completions => none,
@@ -167,6 +170,10 @@ handle_call(read_pool, _From, #{slots := Slots} = S) ->
 handle_call({stop_row, K}, _From, #{slots := Slots} = S) ->
     #{K := #{row := {_, G}} = Slot} = Slots,
     {reply, ok, root_changed(S#{slots := Slots#{K := Slot#{row := {stopped, G}}}})};
+handle_call({quarantine, K}, _From, #{slots := Slots} = S) ->
+    #{K := #{row := {_, G}, lifetime := L} = Slot} = Slots,
+    Slot1 = Slot#{row := {quarantined, G}, lifetime := L + 1},
+    {reply, ok, root_changed(S#{slots := Slots#{K := Slot1}})};
 handle_call({start, K, G}, _From, #{slots := Slots} = S) ->
     #{K := #{identity := #{generation := G, crc := Crc}} = Slot} = Slots,
     Worker = #{
@@ -623,12 +630,12 @@ root_bytes(#{base := Base, slots := Slots, seq := Seq} = S) ->
     Children = maps:from_list([
         {Base + K, #{
             state => State,
-            lifetime => 0,
+            lifetime => L,
             budget => 0,
             last_restart => 0,
             slot_generation => G
         }}
-     || K := #{row := {State, G}} <- Slots, State =/= unset
+     || K := #{row := {State, G}, lifetime := L} <- Slots, State =/= unset
     ]),
     chryso_status_bytes:encode(#{
         root_generation => 1,

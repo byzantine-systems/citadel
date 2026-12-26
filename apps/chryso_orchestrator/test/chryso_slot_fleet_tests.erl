@@ -22,6 +22,7 @@ identity names the owner (R1).
 | the drain's word sent to the admitter, not the slot's lifecycle | a_drain_waits_for_work_in_flight |
 | an abandon leaving work in flight unanswered | a_drain_past_its_deadline_is_fenced |
 | a hang report sent to the admitter, not the slot's lifecycle | a_hung_worker_is_replaced |
+| Root's row read without its lifetime count, so a quarantine is unnumbered (W70) | a_quarantine_poisons_its_workload |
 | the admitter's table not kept | a_restarted_admitter_moves_nothing |
 | a restarted lifecycle declared ready at its old generation | a_restarted_lifecycle_fences_and_readies |
 | a new pool not adopting from the identity | a_new_pool_adopts_from_the_identity |
@@ -261,6 +262,7 @@ hang_cleanup([Root, Pool]) ->
 hang_test_() ->
     {foreach, fun hang_setup/0, fun hang_cleanup/1, [
         fun a_hung_worker_is_replaced/1,
+        fun a_quarantine_poisons_its_workload/1,
         fun a_busy_worker_is_left_alone/1,
         fun liveness_crashes_leave_workloads_alone/1
     ]}.
@@ -298,6 +300,30 @@ liveness_crashes_leave_workloads_alone(_) ->
      || Name <- Names
     ],
     ?_assertEqual([{Name, ok, ready, G0, true} || Name <- Names], Seen).
+
+%% Root quarantines slot 0 as often as the budget allows (2): each time the
+%% reclaimed slot is free, the workload is placed again after the first,
+%% refused after the second, and placed once pardoned (law P1).
+a_quarantine_poisons_its_workload(_) ->
+    Round = fun() ->
+        Assigned = chryso_slots:assign(9, 0),
+        ok = until(fun() -> phase(0) =:= ready end),
+        ok = chryso_fake_pool:quarantine(0),
+        ok = until(fun() -> phase(0) =:= quarantined end),
+        Reclaimed = chryso_slots:reclaim(0),
+        ok = until(fun() -> phase(0) =:= unassigned end),
+        {Assigned, Reclaimed}
+    end,
+    Rounds = [Round(), Round()],
+    Refused = chryso_slots:assign(9, 0),
+    Other = chryso_slots:assign(4, 1),
+    [
+        ?_assertEqual([{{assigned, 0}, {reclaimed, 0}} || _ <- [1, 2]], Rounds),
+        ?_assertEqual({error, poisoned}, Refused),
+        ?_assertEqual({assigned, 2}, Other),
+        ?_assertEqual(pardoned, chryso_slots:pardon(9)),
+        ?_assertEqual({assigned, 0}, chryso_slots:assign(9, 0))
+    ].
 
 %% --- drains ------------------------------------------------------------------------
 

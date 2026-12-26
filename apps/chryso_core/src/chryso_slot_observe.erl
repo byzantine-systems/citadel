@@ -48,10 +48,17 @@ a copy:
     view/0, root_row/0, worker/0, want/0, conditions/0, truth/0, phase/0, fail_reason/0
 ]).
 
--doc "Root's row for the slot, or `unknown` when no page could be read.".
+-doc """
+Root's row for the slot, or `unknown` when no page could be read. `lifetime`
+is Root's fault count, which numbers a quarantine (`chryso_slot_unit`).
+""".
 -type root_row() ::
     unknown
-    | #{state := live | stopped | gone | quarantined | unset, slot_generation := non_neg_integer()}.
+    | #{
+        state := live | stopped | gone | quarantined | unset,
+        slot_generation := non_neg_integer(),
+        lifetime => non_neg_integer()
+    }.
 
 -doc "A worker's phase, as `WorkerPhase` names it.".
 -type phase() :: unset | booting | scrubbing | reconciling | ready | failed | draining | drained.
