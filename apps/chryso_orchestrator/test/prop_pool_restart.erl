@@ -25,6 +25,9 @@ the third.
 - **T9**: a killed supervisor costs the pool one restart and no slot a
   crash, even while the children it left still hold their names (S47).
 - **T10**: no crash changes the admitter's table.
+- **Q5**: a crash sends no tell to a lifecycle it does not renew: every
+  such lifecycle's row had applied its entry. Seen by tracing, since a tell
+  at the applied number changes nothing a row shows.
 
 - **I1**: an `ok` answer carries its own request's result, whatever a
   dispatcher that ended left in the journal (`one_request_per_id` in
@@ -42,6 +45,7 @@ kills spanning under 10 s and none between 10 and 11 s.
 | the keeper and operator ahead of the fleet | prop_a_crash_touches_only_what_follows_it (T6) |
 | the dispatcher ahead of the fleet | prop_a_crash_touches_only_what_follows_it (T4) |
 | the admitter's table not recalled | prop_a_crash_touches_only_what_follows_it (T10) |
+| a restarted admitter that tells every unit once | prop_a_crash_touches_only_what_follows_it, prop_each_own_child_renews_what_follows_it (Q5) |
 | slot trees `transient` under their supervisor | prop_a_crash_touches_only_what_follows_it (T1) |
 | the liveness controller `permanent` in its tree | prop_a_liveness_loop_keeps_its_tree (T1) |
 | the lifecycle `temporary` in its tree | prop_a_crash_touches_only_what_follows_it (T2) |
@@ -80,6 +84,8 @@ kills spanning under 10 s and none between 10 and 11 s.
 ]).
 %% The window of the pool's intensity and of a slot tree's.
 -define(WINDOW_MS, 10000).
+%% A tell as a lifecycle receives it, as a match pattern.
+-define(TELL, {'$gen_cast', {event, {tell, '_', '_'}}}).
 
 prop_a_crash_touches_only_what_follows_it() ->
     proper:numtests(
@@ -331,15 +337,56 @@ crash(I, Victim) ->
     Before = seen(),
     case maps:get(struck(Victim), Before) of
         Old when is_pid(Old) ->
+            Heard = hear(Victim, Before),
             kill(Old),
             Settled = until(fun() -> settled(Victim, Before, seen()) end),
             _ = absorbed(),
-            case {Settled, judge(Victim, Before, seen())} of
+            Told = told(Heard),
+            case {Settled, judge(Victim, Before, seen()) ++ Told} of
                 {ok, []} -> [];
                 {S, Diff} -> [{I, Victim, S, Diff}]
             end;
         Missing ->
             [{I, Victim, missing, Missing}]
+    end.
+
+%% Q5: trace the tells that reach the lifecycles a kill of `Victim` keeps,
+%% and nothing else they receive.
+hear(Victim, Before) ->
+    Renewed = renewed(Victim),
+    _ = erlang:trace_pattern('receive', [{['_', '_', ?TELL], [], []}], []),
+    [
+        {K, P}
+     || K <- ?SLOTS,
+        not lists:member({life, K}, Renewed),
+        P <- [maps:get({life, K}, Before)],
+        is_pid(P),
+        erlang:trace(P, true, ['receive']) =:= 1
+    ].
+
+%% Every tell a heard lifecycle got, once its trace is delivered; tracing is
+%% off and the pattern back to every message when this returns.
+told(Heard) ->
+    Told = [
+        {told, K, Tell}
+     || {K, P} <- Heard,
+        Tell <- begin
+            _ = is_process_alive(P) andalso erlang:trace(P, false, ['receive']),
+            Ref = erlang:trace_delivered(P),
+            receive
+                {trace_delivered, P, Ref} -> ok
+            after 1000 -> ok
+            end,
+            tells(P)
+        end
+    ],
+    _ = erlang:trace_pattern('receive', true, []),
+    Told.
+
+tells(P) ->
+    receive
+        {trace, P, 'receive', {'$gen_cast', {event, Tell}}} -> [Tell | tells(P)]
+    after 0 -> []
     end.
 
 %% The kills' span, whether the pool is `up` or `{down, Why}`, and what a
