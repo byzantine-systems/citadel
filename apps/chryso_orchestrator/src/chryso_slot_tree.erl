@@ -2,16 +2,19 @@
 -moduledoc """
 One slot's processes, `one_for_one`, registered as `chryso_slots:tree(K)`.
 
-- The slot's lifecycle (`chryso_slots:life_child/2`), `permanent`: this
-  tree restarts it, each time at a higher incarnation, and four crashes in
-  10 s end the tree.
+- The slot's lifecycle (`chryso_slots:life_child/2`), `transient` and
+  `significant`: this tree restarts it after a crash, each time at a higher
+  incarnation, and four crashes in 10 s end the tree. A lifecycle that ends
+  `normal` has vacated its slot (`chryso_slot_unit:done/1`), and the tree
+  ends with it (`auto_shutdown`).
 - The slot's liveness controller (`chryso_slots:live_child/2`), started by
   `chryso_slot_keeper` as a `temporary` child: the operator paces its
   restarts, so its crashes never spend this tree's intensity.
 
-A tree that ends takes both with it and logs a supervisor report with
+A tree that gives up takes both with it and logs a supervisor report with
 `reason => reached_max_restart_intensity`. The keeper sees the controller
-go, and the operator starts the tree again.
+go, and the operator starts the tree again: after a backoff when it gave
+up, and only once the slot is wanted when it vacated.
 
 `init/1` first reaps what a killed tree left (`chryso_orphans`).
 """.
@@ -41,4 +44,10 @@ start_life(K, #{params := Params} = Spec) ->
     {ok, {supervisor:sup_flags(), [supervisor:child_spec()]}}.
 init({Life, K}) ->
     ok = chryso_orphans:reap([chryso_slots:life(K), chryso_slots:name(K)]),
-    {ok, {#{strategy => one_for_one, intensity => 3, period => 10}, [Life]}}.
+    Flags = #{
+        strategy => one_for_one,
+        intensity => 3,
+        period => 10,
+        auto_shutdown => any_significant
+    },
+    {ok, {Flags, [Life]}}.

@@ -113,16 +113,18 @@ model(Name, Timeout) ->
     gen_statem:call(Name, model, Timeout).
 
 -doc """
-Ask the controller registered as `Name` for its `report`, its `model` or a
-`scan` within `Timeout`, for a caller that must not fail when the controller
+Ask the controller registered as `Name` for its `report`, its `model`, its
+`replay` or a `scan` within `Timeout`, for a caller that must not fail when the controller
 is down or restarting: `{reply, Answer}`, or `unknown` when it is not
 registered, died with the request, or did not answer in time. The request
 API's documented results are matched, never an exit caught, and a timed-out
 request is abandoned, so a late reply is dropped.
 """.
--spec ask(Name :: atom(), Request :: report | model | scan, Timeout :: timeout()) ->
+-spec ask(Name :: atom(), Request :: report | model | scan | replay, Timeout :: timeout()) ->
     {reply, term()} | unknown.
-ask(Name, Request, Timeout) when Request =:= report; Request =:= model; Request =:= scan ->
+ask(Name, Request, Timeout) when
+    Request =:= report; Request =:= model; Request =:= scan; Request =:= replay
+->
     case whereis(Name) of
         undefined ->
             unknown;
@@ -465,16 +467,22 @@ forget(Label, #{requests := Rs} = Data) ->
     }.
 
 %% The state is the model's phase. The read timer is armed at the next read,
-%% unless one is out, when its answer arms it.
+%% unless one is out, when its answer arms it. A done model stops the engine
+%% `normal`, its plan performed and this step's replies delivered first.
 -spec settle(data(), [gen_statem:action()]) ->
     gen_statem:event_handler_result(chryso_reconciler:phase()).
 settle(#{spec := #{mod := Mod}, model := M, reading := Reading, next_read := Next} = Data, Actions) ->
-    Read =
-        case Reading of
-            none -> [read_at(Next, Data)];
-            _ -> []
-        end,
-    {next_state, Mod:phase(M), Data, Actions ++ Read}.
+    case chryso_reconciler:done(Mod, M) of
+        true ->
+            {stop_and_reply, normal, [A || {reply, _From, _Reply} = A <- Actions], Data};
+        false ->
+            Read =
+                case Reading of
+                    none -> [read_at(Next, Data)];
+                    _ -> []
+                end,
+            {next_state, Mod:phase(M), Data, Actions ++ Read}
+    end.
 
 -spec read_at(integer(), data()) -> gen_statem:action().
 read_at(T, #{origin := Origin} = Data) ->

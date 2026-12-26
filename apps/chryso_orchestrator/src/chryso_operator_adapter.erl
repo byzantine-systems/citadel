@@ -1,8 +1,8 @@
 -module(chryso_operator_adapter).
 -moduledoc """
 The `chryso_controller_adapter` of the pool operator (`chryso_pool_set`):
-it reads children, crashes and verdicts from `chryso_slot_keeper` and asks
-the keeper to start controllers. A hung slot is reported to that slot's
+it reads children, crashes, verdicts and the wanted slots from
+`chryso_slot_keeper` and asks the keeper to start controllers. A hung slot is reported to that slot's
 lifecycle (`chryso_slots:life(K)`) as the intent `{hung, G}`. Its answer
 feeds nothing: the next reading shows whether the slot still hangs.
 
@@ -38,6 +38,7 @@ read(_Params) ->
 observation({reply, Read}, N, Now, _Params) ->
     #{children := Children, crashes := Crashes, windows := Windows, live := Live, hung := Hung} =
         Read,
+    Wanted = maps:get(wanted, Read),
     At = fun(Age) -> max(0, Now - Age) end,
     Recovered =
         case N of
@@ -45,7 +46,11 @@ observation({reply, Read}, N, Now, _Params) ->
             _ -> []
         end,
     Recovered ++ [{crashed, K, Inc, At(Age)} || {K, Inc, Age} <- Crashes] ++
-        [{observed, #{read => N, children => Children, live => Live, hung => Hung}}];
+        [
+            {observed, #{
+                read => N, children => Children, live => Live, hung => Hung, wanted => Wanted
+            }}
+        ];
 observation(lost, N, _Now, _Params) ->
     [{observed, #{read => N, children => unreadable, live => #{}}}].
 

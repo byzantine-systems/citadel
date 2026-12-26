@@ -45,6 +45,7 @@ setup(Config) ->
     Pids = slot_split_rig:start(),
     [slot_split_rig:unit(K, 1, Config) || K <- [0, 1, 2]],
     _ = slot_split_rig:fleet(),
+    _ = slot_split_rig:operator(Config),
     ok = slot_split_rig:heard(),
     Pids.
 
@@ -196,7 +197,7 @@ a_restarted_lifecycle_fences_and_readies(_) ->
     ok = until(fun() -> phase(0) =:= ready andalso phase(1) =:= ready end),
     {G0, G1} = {gen(0), gen(1)},
     kill(whereis(chryso_slots:life(0))),
-    _ = slot_split_rig:unit(0, 2),
+    _ = slot_split_rig:unit(0, 9),
     Back = until(fun() -> phase(0) =:= ready andalso gen(0) > G0 end),
     [
         ?_assertEqual(ok, Back),
@@ -211,10 +212,14 @@ a_new_pool_adopts_from_the_identity(_) ->
     {assigned, 0} = chryso_slots:assign(9, 0),
     ok = until(fun() -> phase(0) =:= ready end),
     G0 = gen(0),
-    [kill(whereis(N)) || N <- [chryso_pool_fleet | [chryso_slots:life(K) || K <- [0, 1, 2]]]],
+    [
+        kill(whereis(N))
+     || N <- [chryso_pool_operator, chryso_pool_fleet | [chryso_slots:life(K) || K <- [0, 1, 2]]]
+    ],
     ok = pool_test_config:forget(),
-    [slot_split_rig:unit(K, 2) || K <- [0, 1, 2]],
+    [slot_split_rig:unit(K, 9) || K <- [0, 1, 2]],
     _ = slot_split_rig:fleet(),
+    _ = slot_split_rig:operator(),
     Back = until(fun() -> phase(0) =:= ready andalso gen(0) > G0 end),
     Again = chryso_slots:assign(9, 0),
     [

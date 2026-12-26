@@ -5,14 +5,28 @@ port, the Root port over `pool_root_bridge` and `chryso_slot_status`, with a
 lifecycle per slot and the admitter started on request, bare (`admitter/0`)
 or through `chryso_pool_fleet` (`fleet/0,1`). Root holds every slot stopped
 at the start. Nothing is linked to the caller.
+
+`operator/0,1,2` stands in for the keeper and the operator: it starts a
+vacated slot's lifecycle again, one incarnation up, once the slot is wanted
+(`chryso_slot_unit:wanted/3`), at every tick (20 ms) and scan. A slot with no row is a crash and left to the
+test.
 """.
 
--export([start/0, stop/1, unit/2, unit/3, admitter/0, fleet/0, fleet/1, config/0, classes/0]).
+-export([
+    start/0,
+    stop/1,
+    unit/2, unit/3,
+    admitter/0,
+    fleet/0, fleet/1,
+    operator/0, operator/1, operator/2
+]).
+-export([config/0, classes/0]).
 -export([until/1, kill/1, row/1, view/1, table/0, settled/0, heard/0]).
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
 
 -define(LAYOUT, #{classes => [0, 0, 1], child_base => 6}).
 -define(ADMITTER, chryso_pool_fleet).
+-define(OPERATOR, chryso_pool_operator).
 
 classes() -> maps:get(classes, ?LAYOUT).
 
@@ -52,7 +66,7 @@ stop(_Pids) -> reap().
 reap() ->
     Lives = [chryso_slots:life(K) || K <- slots()],
     ok = chryso_orphans:reap(
-        [?ADMITTER | Lives] ++
+        [?OPERATOR, ?ADMITTER | Lives] ++
             [chryso_slot_status, chryso_root_port, chryso_pool_port, chryso_fake_pool]
     ),
     pool_test_config:forget().
@@ -83,6 +97,61 @@ fleet(Spec) ->
     {ok, Pid} = chryso_pool_fleet:start_link(Spec),
     unlink(Pid),
     Pid.
+
+operator() ->
+    operator(config()).
+
+operator(Config) ->
+    operator(Config, 20).
+
+operator(Config, TickMs) ->
+    Self = self(),
+    Pid = spawn(fun() ->
+        true = register(?OPERATOR, self()),
+        Self ! {up, self()},
+        operate(Config, TickMs)
+    end),
+    receive
+        {up, Pid} -> Pid
+    end.
+
+operate(Config, TickMs) ->
+    receive
+        {'$gen_call', From, scan} ->
+            ok = start_wanted(Config),
+            gen:reply(From, ok)
+    after TickMs ->
+        ok = start_wanted(Config)
+    end,
+    operate(Config, TickMs).
+
+start_wanted(Config) ->
+    Rows = chryso_slot_status:rows(),
+    Vacated = [{K, R} || is_map(Rows), {K, #{vacated := true} = R} <- maps:to_list(Rows)],
+    Roots = roots(Vacated),
+    Table = chryso_slots:table(),
+    lists:foreach(
+        fun({K, #{inc := Inc} = Row}) ->
+            Seq =
+                case Table of
+                    #{K := {N, _}} -> N;
+                    #{} -> none
+                end,
+            Wanted = chryso_slot_unit:wanted(Row, Seq, maps:get(K, Roots, unknown)),
+            _ = [
+                unit(K, Inc + 1, Config)
+             || Wanted, whereis(chryso_slots:life(K)) =:= undefined
+            ]
+        end,
+        Vacated
+    ).
+
+roots([]) ->
+    #{};
+roots(_) ->
+    {Port, Request} = chryso_pool_port:snapshot_request(),
+    #{slots := Slots} = gen_server:call(Port, Request),
+    #{K => State || #{slot := K, root := #{state := State}} <- Slots}.
 
 %% The admitter's table, from its model.
 table() ->

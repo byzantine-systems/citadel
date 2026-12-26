@@ -23,7 +23,7 @@ slot index is below 63 (`slot()`), and any other raises.
 """.
 
 -export([live_child/2, slot_spec/2, operator_spec/1, name/1, tree/1, slots/1]).
--export([unit_spec/3, admit_spec/1, life/1, life_child/2]).
+-export([unit_spec/3, admit_spec/1, life/1, life_child/2, table/0]).
 -export([status/0, describe/1, want/3, revive/1, deployed/2]).
 -export([assign/2, release/1, reclaim/1, pardon/1, fleet/0, fleet_replay/0, ready_routes/1]).
 -export_type([config/0, fleet_config/0, slot/0]).
@@ -104,15 +104,17 @@ live_child(Config, K) ->
     }.
 
 -doc """
-Slot `K`'s lifecycle as a child of its tree: `permanent`, restarted by the
-tree at a fresh incarnation (`chryso_slot_tree:start_life/2`).
+Slot `K`'s lifecycle as a child of its tree: `transient`, restarted after
+a crash at a fresh incarnation (`chryso_slot_tree:start_life/2`), and
+`significant`, so its `normal` end, a vacated slot, ends the tree.
 """.
 -spec life_child(Config :: config(), K :: slot()) -> supervisor:child_spec().
 life_child(Config, K) ->
     #{
         id => life,
         start => {chryso_slot_tree, start_life, [K, unit_spec(Config, K, 0)]},
-        restart => permanent,
+        restart => transient,
+        significant => true,
         shutdown => 2000
     }.
 
@@ -250,9 +252,11 @@ fleet() ->
     end.
 
 -doc """
-Refold the admitter's decision log and that of every lifecycle with a
-published row through their pure steps: `match`, or the first that differs
-with its name. Exits when one of them is down.
+Refold the admitter's decision log and that of every lifecycle whose
+published row is not `vacated` through their pure steps: `match`, or the
+first that differs with its name. A vacated slot has no lifecycle, and its
+log went with it. Exits when the admitter is down; a lifecycle that is down
+under a row not vacated answers `{Name, down}`.
 """.
 -spec fleet_replay() -> match | {atom(), term()}.
 fleet_replay() ->
@@ -260,16 +264,39 @@ fleet_replay() ->
         unknown ->
             {chryso_slot_status, unknown};
         Rows ->
-            replays([chryso_pool_fleet | [life(K) || K <- lists:sort(maps:keys(Rows))]])
+            case chryso_controller:replay(chryso_pool_fleet, ?TIMEOUT) of
+                match -> replays([K || K := #{vacated := false} <- maps:iterator(Rows, ordered)]);
+                Differs -> {chryso_pool_fleet, Differs}
+            end
     end.
 
--spec replays([atom()]) -> match | {atom(), term()}.
+-spec replays([slot()]) -> match | {atom(), term()}.
 replays([]) ->
     match;
-replays([Name | Rest]) ->
-    case chryso_controller:replay(Name, ?TIMEOUT) of
-        match -> replays(Rest);
-        Differs -> {Name, Differs}
+replays([K | Rest]) ->
+    case chryso_controller:ask(life(K), replay, ?TIMEOUT) of
+        {reply, match} ->
+            replays(Rest);
+        {reply, Differs} ->
+            {life(K), Differs};
+        unknown ->
+            %% It may have vacated since the rows were read.
+            case chryso_slot_status:rows() of
+                #{K := #{vacated := true}} -> replays(Rest);
+                _ -> {life(K), down}
+            end
+    end.
+
+-doc """
+The admitter's kept table (`chryso_pool_admit:table()`), as its last keep
+left it: empty before the first. What `chryso_slot_keeper` reads to tell
+which slots are wanted.
+""".
+-spec table() -> chryso_pool_admit:table().
+table() ->
+    case persistent_term:get({?MODULE, table}, none) of
+        none -> #{};
+        Table -> Table
     end.
 
 -doc """

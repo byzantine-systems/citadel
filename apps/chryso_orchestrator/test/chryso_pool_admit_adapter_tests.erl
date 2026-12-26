@@ -25,6 +25,7 @@ setup() ->
     Pids = slot_split_rig:start(),
     [slot_split_rig:unit(K, 1) || K <- [0, 1, 2]],
     _ = slot_split_rig:admitter(),
+    _ = slot_split_rig:operator(),
     ok = settled(),
     Pids.
 
@@ -119,16 +120,16 @@ a_restarted_lifecycle_is_told_again(_) ->
     ok = until(fun() -> chryso_slot_status:routes() =/= [] end),
     [{0, G0}] = chryso_slot_status:routes(),
     kill(whereis(chryso_slots:life(0))),
-    _ = slot_split_rig:unit(0, 2),
+    _ = slot_split_rig:unit(0, 9),
     Back = until(fun() ->
         case chryso_slot_status:routes() of
-            [{0, G}] -> G > G0 andalso maps:get(inc, row(0)) =:= 2;
+            [{0, G}] -> G > G0 andalso maps:get(inc, row(0)) =:= 9;
             _ -> false
         end
     end),
     [
         ?_assertEqual(ok, Back),
-        ?_assertMatch(#{inc := 2, owner := 9, applied := 2, phase := ready}, row(0)),
+        ?_assertMatch(#{inc := 9, owner := 9, applied := 2, phase := ready}, row(0)),
         ?_assertEqual({assigned, 0}, chryso_slots:assign(9, 0))
     ].
 

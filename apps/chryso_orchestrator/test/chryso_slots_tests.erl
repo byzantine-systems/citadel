@@ -58,7 +58,6 @@ and each kill restarts only what the supervision boundaries say.
 slots_test_() ->
     {foreach, fun setup/0, fun cleanup/1, [
         fun the_operator_keeps_one_controller_per_slot/1,
-        fun every_tree_runs_a_told_lifecycle/1,
         fun every_registered_name_is_declared/1,
         fun a_wanted_idle_slot_is_deployed/1,
         fun a_stall_turns_hung/1,
@@ -72,14 +71,27 @@ slots_test_() ->
         fun a_crash_looping_pool_stops_the_tree/1
     ]}.
 
+%% With nothing assigned: every slot inspects itself and vacates.
+free_test_() ->
+    {setup, fun() -> start(fun() -> true end) end, fun cleanup/1,
+        fun every_free_slot_is_told_and_vacates/1}.
+
+%% Every slot owned, so each keeps its tree, and no commit is taken, so each
+%% test moves the rows itself.
 setup() ->
+    ok = pool_test_config:own([0, 1, 2]),
+    Sup = start(fun() -> length(children()) =:= 3 end),
+    ok = chryso_fake_pool:hold_commits(),
+    Sup.
+
+start(Ready) ->
     {ok, _} = chryso_fake_root:start(),
     {ok, _} = chryso_fake_pool:start(?LAYOUT),
     %% The dispatcher emits telemetry events (B6.11).
     {ok, _} = application:ensure_all_started(telemetry),
     {ok, Sup} = chryso_orchestrator_sup:start_link(chryso_fake_root, ?DRIVERS, ?POOL),
     unlink(Sup),
-    ok = until(fun() -> length(children()) =:= 3 end),
+    ok = until(Ready),
     Sup.
 
 cleanup(Sup) ->
@@ -106,36 +118,47 @@ the_operator_keeps_one_controller_per_slot(_) ->
         ?_assertEqual(lists:sort(Trees), lists:sort(slot_trees:trees()))
     ].
 
-%% Each tree runs its slot's lifecycle, and the admitter tells each one its
-%% entry: with nothing assigned every slot is told `free`, applies it and
-%% commands nothing.
-every_tree_runs_a_told_lifecycle(_) ->
-    Lives = [whereis(chryso_slots:life(K)) || K <- [0, 1, 2]],
-    Told = until(fun() ->
+%% Each slot's lifecycle is told `free`, applies it, says so in a last row
+%% and goes with its tree. Nobody crashed, nothing is started again, and the
+%% fleet still reads `unassigned` (V2, V3).
+every_free_slot_is_told_and_vacates(_) ->
+    Vacated = until(fun() ->
         case chryso_slot_status:rows() of
-            #{0 := #{applied := 1}, 1 := #{applied := 1}, 2 := #{applied := 1}} -> true;
-            _ -> false
+            #{0 := #{vacated := true}, 1 := #{vacated := true}, 2 := #{vacated := true}} ->
+                slot_trees:trees() =:= [];
+            _ ->
+                false
         end
     end),
-    Decided = [
-        maps:get(decided, chryso_controller:snapshot(Life, 5000))
-     || Life <- Lives, is_pid(Life)
-    ],
+    Incs = [Inc || #{inc := Inc} <- maps:values(chryso_slot_status:rows())],
+    timer:sleep(200),
+    #{children := Children, windows := Windows, wanted := Wanted} =
+        gen_server:call(chryso_slot_keeper, read),
+    #{operator := #{conditions := Conds}} = chryso_slots:status(),
     [
-        ?_assert(lists:all(fun is_pid/1, Lives)),
-        ?_assertEqual(lists:sort(Lives), lists:sort(slot_trees:lifecycles())),
-        ?_assertEqual(ok, Told),
-        ?_assertEqual(
-            [{true, unassigned, none}, {true, unassigned, none}, {true, unassigned, none}], [
-                {maps:get(told, R), maps:get(phase, R), maps:get(owner, R)}
-             || R <- maps:values(chryso_slot_status:rows())
-            ]
-        ),
+        ?_assertEqual(ok, Vacated),
+        ?_assertEqual([], slot_trees:trees()),
+        ?_assertEqual(Incs, [Inc || #{inc := Inc} <- maps:values(chryso_slot_status:rows())]),
+        ?_assertEqual({[], #{}, []}, {Children, Windows, Wanted}),
         ?_assertEqual(
             #{0 => {1, free}, 1 => {1, free}, 2 => {1, free}},
             chryso_pool_admit:table(chryso_controller:model(chryso_pool_fleet, 5000))
         ),
-        ?_assertEqual([0, 0, 0], Decided)
+        ?_assertEqual(
+            [{unassigned, none} || _ <- [0, 1, 2]],
+            [{P, W} || #{phase := P, owner := W} <- maps:values(chryso_slots:fleet())]
+        ),
+        ?_assertEqual(
+            [{false, vacated} || _ <- [0, 1, 2]],
+            [
+                begin
+                    #{status := St, reason := R} = chryso_cond:get(controller, maps:get(K, Conds)),
+                    {St, R}
+                end
+             || K <- [0, 1, 2]
+            ]
+        ),
+        ?_assertEqual(match, chryso_slots:fleet_replay())
     ].
 
 %% The `.app.src` lists every name the running tree registers, but for the

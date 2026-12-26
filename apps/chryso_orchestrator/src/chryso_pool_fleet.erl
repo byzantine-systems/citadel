@@ -17,7 +17,10 @@ otherwise have to poll for.
   free and is not waited for.
 - **Visible**: an assign, a release or a reclaim answers once the slot's
   published row has applied it, or after 2 s. The answer is the admission
-  either way: a lifecycle that is down applies it when it is back.
+  either way: a lifecycle that is down applies it when it is back. A slot
+  that vacated has no lifecycle: the operator is asked to read now, so its
+  tree starts, and the admitter to read again while the wait lasts, so the
+  new lifecycle is told.
 
 The start is the engine's and waits for nobody: a start that waited for
 the slots held the pool supervisor while a port kept dying (W68).
@@ -56,8 +59,27 @@ admit(Intent) ->
 -spec decide(term()) -> term().
 decide(Intent) ->
     Reply = chryso_controller:intent(?MODULE, Intent, ?TIMEOUT),
-    _ = [until(fun() -> applied(K) end, ?VISIBLE_MS) || K <- placed(Reply)],
+    _ = [shown(K) || K <- placed(Reply)],
     Reply.
+
+%% Wait for slot `K`'s row to show the admitter's entry, its tree started
+%% first when the slot had vacated.
+-spec shown(chryso_slots:slot()) -> ok | timeout.
+shown(K) ->
+    case whereis(chryso_slots:life(K)) of
+        undefined ->
+            _ = chryso_controller:ask(chryso_pool_operator, scan, ?TIMEOUT),
+            until(fun() -> applied(K) orelse reread() end, ?VISIBLE_MS);
+        _Pid ->
+            until(fun() -> applied(K) end, ?VISIBLE_MS)
+    end.
+
+%% The admitter reads the rows again, and so tells a lifecycle that just
+%% published its first: never the answer the wait is for.
+-spec reread() -> false.
+reread() ->
+    _ = chryso_controller:ask(?MODULE, scan, ?TIMEOUT),
+    false.
 
 %% The slot an admitted intent changed.
 -spec placed(term()) -> [chryso_slots:slot()].
@@ -78,15 +100,18 @@ applied(K) ->
 -spec unheard() -> [chryso_slots:slot()].
 unheard() ->
     maybe
+        {reply, Before} ?= chryso_controller:ask(?MODULE, model, ?TIMEOUT),
+        #{classes := Classes} = chryso_pool_admit:summary(Before),
+        %% Before the rows are read: a slot that vacates in between is
+        %% waited for, and its last row settles it (W79).
+        Running = [K || K <- lists:sort(maps:keys(Classes)), is_pid(whereis(chryso_slots:life(K)))],
         {reply, ok} ?= chryso_controller:ask(?MODULE, scan, ?TIMEOUT),
         {reply, Model} ?= chryso_controller:ask(?MODULE, model, ?TIMEOUT),
-        #{classes := Classes} = chryso_pool_admit:summary(Model),
         Table = chryso_pool_admit:table(Model),
         Rows = chryso_pool_admit:rows(Model),
         [
             K
-         || K <- lists:sort(maps:keys(Classes)),
-            whereis(chryso_slots:life(K)) =/= undefined,
+         || K <- Running,
             case {Table, Rows} of
                 {#{K := {Seq, _}}, #{K := #{applied := Applied}}} -> Applied < Seq;
                 {_, _} -> true

@@ -14,6 +14,10 @@ order), event casts, other casts and waits. After every step:
 - E3 (an event is an input): a cast `{event, E}` is logged after a tick taken
   when it arrived and reaches the model; any other cast is not an input.
 
+- Done (an engine ends with its model): an engine whose model is not done
+  is alive after every step above. `{finish, Effects}` is answered, then the
+  engine ends `normal`, its last plan's keeps, tells and commands performed.
+
 The log replays after every step.
 
 | Planted defect | Killed by |
@@ -25,10 +29,15 @@ The log replays after every step.
 | a notify sent twice | E2 |
 | an event fed with no tick before it | E3 |
 | an event cast dropped | E3 |
+| the step's replies dropped at the stop | Done |
+| a done engine that ends `shutdown` | Done |
+| a done model that keeps its engine | Done |
+| an engine that ends once nothing is out | Done (`engine_died`) |
+| done without a `done/1` | Done (`engine_died`), `prop_reconciler` |
 """.
 -include_lib("proper/include/proper.hrl").
 
--export([prop_effect_results/0]).
+-export([prop_effect_results/0, prop_a_done_model_ends_its_engine/0]).
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
 
 -define(ENGINE, prop_controller_effects_engine).
@@ -44,6 +53,19 @@ prop_effect_results() ->
             ?WHENFAIL(
                 io:format("script ~p~nproblem ~p~n", [Script, Problem]),
                 aggregate(classes(Script), Result)
+            )
+        end
+    ).
+
+prop_a_done_model_ends_its_engine() ->
+    ?FORALL(
+        {Script, Last},
+        {script(), list(effect())},
+        begin
+            {Result, Problem} = finish(Script, Last),
+            ?WHENFAIL(
+                io:format("script ~p~nlast ~p~nproblem ~p~n", [Script, Last, Problem]),
+                aggregate([{last, C} || C <- classes([{emit, Last}])], Result)
             )
         end
     ).
@@ -102,6 +124,40 @@ run(Script) ->
         case Result of
             true -> settled();
             false -> {Result, Problem}
+        end
+    after
+        ok = stop()
+    end.
+
+%% The script unchecked, then the finishing intent with the engine watched.
+finish(Script, Last) ->
+    ok = start(),
+    try
+        Want0 = #{kept => none, told => [], commands => [], noted => [], next => 1},
+        Want1 = lists:foldl(fun perform/2, Want0, Script),
+        Pid = whereis(?ENGINE),
+        Ref = monitor(process, Pid),
+        {Concrete, Want2} = lists:mapfoldl(fun concrete/2, Want1, Last),
+        Reply = chryso_controller:intent(?ENGINE, {finish, Concrete}, 1000),
+        Reason =
+            receive
+                {'DOWN', Ref, process, Pid, R} -> R
+            after 1000 -> still_running
+            end,
+        #{kept := Kept, told := Told, commands := Commands} = Want2,
+        Problems = lists:append([
+            [{reply, Reply} || Reply =/= ok],
+            [{reason, Reason} || Reason =/= normal],
+            [{kept, Got, Kept} || Got <- [persistent_term:get(?KEY, none)], Got =/= Kept],
+            [{told, Got, Told} || Got <- [relay_sink:told()], Got =/= Told],
+            [
+                {sent, Got, Commands}
+             || Got <- [gen_server:call(relay_sink, {sent, Pid})], Got =/= length(Commands)
+            ]
+        ]),
+        case Problems of
+            [] -> {true, none};
+            _ -> {false, Problems}
         end
     after
         ok = stop()

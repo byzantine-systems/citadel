@@ -33,7 +33,7 @@ module's own. Models must be plain data (no pid, reference or fun), so
 steps replay and compare on any node.
 """.
 
--export([step/3, allowed/4, forbidden/1, phases/0, ready/2, counts/2]).
+-export([step/3, allowed/4, forbidden/1, phases/0, ready/2, done/2, counts/2]).
 -export_type([phase/0, input/0, model/0, effect/0, intent/0, kind/0]).
 
 -doc "Where a controller stands: no command out, or one in flight.".
@@ -75,7 +75,9 @@ steps replay and compare on any node.
 -callback admit(intent(), model()) -> {ok, Reply :: term(), Events :: [term()]} | {error, atom()}.
 -doc "Whether a composite is ready, from its parts. Leaves leave it out.".
 -callback ready(model()) -> boolean().
--optional_callbacks([ready/1]).
+-doc "Whether the model has nothing left to do, ever: its engine then stops.".
+-callback done(model()) -> boolean().
+-optional_callbacks([ready/1, done/1]).
 
 -doc "Absorb one input, plan, and read when to run next from the report.".
 -spec step(Mod :: module(), Input :: input(), Model :: model()) ->
@@ -105,6 +107,11 @@ ready(Mod, Model) ->
             map_size(Cs) > 0 andalso
                 lists:all(fun(C) -> chryso_cond:status(ready, C) =:= true end, maps:values(Cs))
     end.
+
+-doc "Whether `Model` is done: its module's `done/1`, and never without one.".
+-spec done(Mod :: module(), Model :: model()) -> boolean().
+done(Mod, Model) ->
+    erlang:function_exported(Mod, done, 1) andalso Mod:done(Model).
 
 -doc """
 A model's keys counted by their `ready` condition, after Kubernetes'

@@ -13,7 +13,8 @@ slot: what `admit/1` waits for, and that each wait ends.
 - **Fresh**: an admission is decided on rows read after the call, by an
   admitter that reads at no other time.
 - **Visible**: when an admission returns, its slot's published row has
-  applied it; with the lifecycle held it returns after 2 s all the same.
+  applied it; with the lifecycle held it returns after 2 s all the same. A
+  vacated slot's lifecycle is started and told by the call itself.
 - **The start waits for nobody**, lifecycles held or not (W68).
 
 | Planted defect | Caught by |
@@ -26,6 +27,9 @@ slot: what `admit/1` waits for, and that each wait ends.
 | a wait that gives up 20 s late | a_held_lifecycle_delays_no_refusal_past_the_bound, a_held_lifecycle_delays_no_answer_past_the_bound |
 | an intent with no read before it | an_admission_reads_first, an_admission_is_visible |
 | an admission that returns before its row | an_admission_is_visible, a_held_lifecycle_delays_no_answer_past_the_bound |
+| who has a lifecycle read after the rows (W79) | the_first_assign_after_a_start_is_placed |
+| the operator not asked to read | an_assign_to_a_vacated_slot_is_visible |
+| the admitter not asked to read again | an_assign_to_a_vacated_slot_is_visible |
 | an admission that waits ten times its bound | a_held_lifecycle_delays_no_answer_past_the_bound |
 | a start that waits for the slots (the design before W68) | `chryso_slots_tests:a_crash_looping_pool_stops_the_tree`, observed |
 """.
@@ -37,6 +41,7 @@ slot: what `admit/1` waits for, and that each wait ends.
 setup() ->
     Pids = slot_split_rig:start(),
     [slot_split_rig:unit(K, 1) || K <- [0, 1, 2]],
+    _ = slot_split_rig:operator(),
     Pids.
 
 %% An admitter that reads at its start and when asked, never by its clock.
@@ -52,6 +57,7 @@ fleet_test_() ->
         fun an_admission_reads_first/1,
         fun an_admission_is_visible/1,
         fun a_held_lifecycle_delays_no_answer_past_the_bound/1,
+        fun an_assign_to_a_vacated_slot_is_visible/1,
         fun a_restarted_admitter_hears_at_once/1,
         fun a_refusal_waits_for_nothing/1
     ]}.
@@ -156,48 +162,71 @@ an_admission_reads_first(_) ->
         ?_assertMatch(#{applied := 3, phase := draining}, row(K))
     ].
 
-%% Slot 0's lifecycle is held for 150 ms. The admission waits for it, and
-%% its row shows the owner the moment the call returns.
+%% Workload 7 ready on slot 0, whose lifecycle is then held for 150 ms. The
+%% admission waits for it, and its row shows the release the moment the call
+%% returns. An owned slot: a free one has no lifecycle to hold.
 an_admission_is_visible(_) ->
-    _ = slot_split_rig:fleet(),
-    ok = slot_split_rig:settled(),
+    ok = owned(),
     Holder = hold(chryso_slots:life(0)),
     {ok, _} = timer:send_after(150, Holder, release),
-    {Micros, Assigned} = timer:tc(fun() -> chryso_pool_fleet:admit({assign, 7, 0}) end),
-    Row = row(0),
-    ok = until(fun() -> chryso_slot_status:routes() =/= [] end),
-    Released = chryso_pool_fleet:admit({release, 7}),
-    After = {maps:get(phase, row(0)), chryso_slot_status:routes()},
+    {Micros, Released} = timer:tc(fun() -> chryso_pool_fleet:admit({release, 7}) end),
+    After = {row(0), chryso_slot_status:routes()},
     [
-        ?_assertEqual({assigned, 0}, Assigned),
-        ?_assertMatch(M when M >= 100000, Micros),
-        ?_assertMatch(#{applied := 2, owner := 7}, Row),
         ?_assertEqual({released, 0}, Released),
-        ?_assertEqual({draining, []}, After)
+        ?_assertMatch(M when M >= 100000, Micros),
+        ?_assertMatch({#{applied := 3, phase := draining}, []}, After)
     ].
 
 %% The lifecycle is held past the bound: the answer comes at the bound, and
 %% the lifecycle applies it once it runs.
 a_held_lifecycle_delays_no_answer_past_the_bound(_) ->
-    _ = slot_split_rig:fleet(),
-    ok = slot_split_rig:settled(),
+    ok = owned(),
     Holder = hold(chryso_slots:life(0)),
-    {Micros, Assigned} = timer:tc(fun() -> chryso_pool_fleet:admit({assign, 7, 0}) end),
+    {Micros, Released} = timer:tc(fun() -> chryso_pool_fleet:admit({release, 7}) end),
     Held = row(0),
     Holder ! release,
-    Applied = until(fun() ->
-        case row(0) of
-            #{applied := 2, owner := 7} -> true;
-            _ -> false
-        end
-    end),
+    Applied = until(fun() -> maps:get(applied, row(0)) =:= 3 end),
     [
-        ?_assertEqual({assigned, 0}, Assigned),
+        ?_assertEqual({released, 0}, Released),
         ?_assertMatch(M when M >= 2000000, Micros),
         ?_assertMatch(M when M < 4000000, Micros),
-        ?_assertMatch(#{applied := 1, owner := none}, Held),
+        ?_assertMatch(#{applied := 2, phase := ready}, Held),
         ?_assertEqual(ok, Applied)
     ].
+
+%% Every slot vacated, and neither the operator nor the admitter reads by
+%% its clock: the assign itself has the slot's lifecycle started and told.
+an_assign_to_a_vacated_slot_is_visible(_) ->
+    kill(whereis(chryso_pool_operator)),
+    _ = slot_split_rig:operator(slot_split_rig:config(), 600000),
+    _ = slot_split_rig:fleet(),
+    ok = until(fun() -> lists:all(fun vacated/1, [0, 1, 2]) end),
+    kill(whereis(chryso_pool_fleet)),
+    _ = quiet(),
+    {Micros, Assigned} = timer:tc(fun() -> chryso_pool_fleet:admit({assign, 7, 0}) end),
+    Row = row(0),
+    [
+        ?_assertEqual({assigned, 0}, Assigned),
+        ?_assertMatch(M when M < 1000000, Micros),
+        ?_assertMatch(#{inc := 2, applied := 2, owner := 7, vacated := false}, Row),
+        ?_assert(vacated(1)),
+        ?_assert(vacated(2))
+    ].
+
+%% Slot `K`'s last row says so, and its lifecycle is gone.
+vacated(K) ->
+    whereis(chryso_slots:life(K)) =:= undefined andalso
+        case row(K) of
+            #{vacated := V} -> V;
+            none -> false
+        end.
+
+%% Workload 7 ready on slot 0.
+owned() ->
+    _ = slot_split_rig:fleet(),
+    ok = slot_split_rig:settled(),
+    {assigned, 0} = chryso_pool_fleet:admit({assign, 7, 0}),
+    until(fun() -> chryso_slot_status:routes() =/= [] end).
 
 %% A killed admitter's successor recalls its table, finds every row applied
 %% and answers at once (Q5: it tells nobody).
@@ -247,6 +276,7 @@ a_refusal_waits_for_nothing(_) ->
 hold(Name) ->
     Self = self(),
     Pid = whereis(Name),
+    true = is_pid(Pid),
     Holder = spawn(fun() ->
         true = erlang:suspend_process(Pid),
         Self ! {held, self()},
