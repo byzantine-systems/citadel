@@ -55,7 +55,6 @@
         chryso_root_page,
         chryso_root_port,
         chryso_slot_adapter,
-        chryso_slot_fleet_adapter,
         chryso_slot_keeper,
         chryso_slot_status,
         chryso_slot_tree,

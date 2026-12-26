@@ -1,9 +1,8 @@
 -module(chryso_route).
 -moduledoc """
 Which slot takes a request (B6.7, law D2). A route is a fact about one slot
-as the fleet last reported it: its class, the generation it is ready at
-(`chryso_slot_fleet:ready_routes/1`) and its journal's head. A slot that
-is not ready has no route.
+as its lifecycle last published it: its class, the generation it is ready
+at and its journal's head. A slot that is not ready has no route.
 
 `pick/3` takes the request's class, the routes, and each slot's pending
 count with the per-slot bound. It chooses among the routes of that class

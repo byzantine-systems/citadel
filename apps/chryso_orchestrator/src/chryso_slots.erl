@@ -22,7 +22,7 @@ Calls time out after 5 seconds. A slot whose controller is down answers
 slot index is below 63 (`slot()`), and any other raises.
 """.
 
--export([live_child/2, slot_spec/2, operator_spec/1, fleet_spec/1, name/1, tree/1, slots/1]).
+-export([live_child/2, slot_spec/2, operator_spec/1, name/1, tree/1, slots/1]).
 -export([unit_spec/3, admit_spec/1, life/1, life_child/2]).
 -export([status/0, describe/1, want/3, revive/1, deployed/2]).
 -export([assign/2, release/1, reclaim/1, pardon/1, fleet/0, fleet_replay/0, ready_routes/1]).
@@ -150,29 +150,6 @@ operator_spec(Config) ->
         },
         adapter => chryso_operator_adapter,
         adapter_params => #{},
-        resync_ms => maps:get(resync_ms, Config),
-        read_deadline_ms => ?READ_DEADLINE_MS,
-        ring => ?RING,
-        intent_key => none
-    }.
-
--doc """
-The engine spec of the slot lifecycle (`chryso_slot_fleet`), registered as
-`chryso_pool_fleet`: the layout's classes, the start deadline and the
-backoff the operator uses, and the disruption budgets.
-""".
--spec fleet_spec(Config :: fleet_config()) -> chryso_controller:spec().
-fleet_spec(#{layout := #{classes := Classes, child_base := Base}} = Config) ->
-    #{
-        mod => chryso_slot_fleet,
-        params => #{
-            classes => Classes,
-            life => life_config(Config),
-            budgets => maps:get(disruption, Config),
-            poison_budget => maps:get(poison_budget, Config)
-        },
-        adapter => chryso_slot_fleet_adapter,
-        adapter_params => #{classes => Classes, child_base => Base},
         resync_ms => maps:get(resync_ms, Config),
         read_deadline_ms => ?READ_DEADLINE_MS,
         ring => ?RING,

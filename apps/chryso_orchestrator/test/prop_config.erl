@@ -31,7 +31,7 @@ whether or not anything read it.
 | a round deadline equal to its round accepted | prop_a_round_outlasts_its_deadline |
 | the dispatcher's burst a constant in `chryso_pool_sup` | prop_every_key_reaches_the_tree |
 | the disruption budget a constant in `chryso_slots` | prop_every_key_reaches_the_tree |
-| a fallback for `poison_budget` left in `chryso_slots:fleet_spec/1` | prop_no_key_is_optional |
+| a fallback for `poison_budget` left in `chryso_slots:admit_spec/1` | prop_no_key_is_optional |
 | `chryso_slots:name/1` naming any integer | prop_only_a_slot_has_a_name |
 | `chryso_slots:name/1` stopping one slot short of the id limit | prop_only_a_slot_has_a_name |
 | a tick with no off value given no ceiling | prop_an_accepted_wait_can_be_armed |
