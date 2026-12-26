@@ -15,6 +15,8 @@ is the free monoid, and `all/1` must be the homomorphism out of it.
 | the later time kept | prop_next_is_the_earliest |
 | blocked dominating everything | prop_blocked_never_hides_a_time |
 | `wait` dropped by `combine` | prop_all_is_the_list_model |
+| `tick/2` counting from the time itself | prop_one_period_shares_its_ticks |
+| `tick/2` answering the time itself on a multiple | prop_one_period_shares_its_ticks |
 
 `prop_every_case_is_reached` is the reach claim: every constructor, a tie
 of two timers, and a blocked key beside a timer occur.
@@ -30,7 +32,8 @@ of two timers, and a blocked key beside a timer occur.
     prop_all_is_the_list_model/0,
     prop_next_is_the_earliest/0,
     prop_blocked_never_hides_a_time/0,
-    prop_every_case_is_reached/0
+    prop_every_case_is_reached/0,
+    prop_one_period_shares_its_ticks/0
 ]).
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
 
@@ -81,6 +84,16 @@ prop_blocked_never_hides_a_time() ->
         {Reason, W},
         {reason(), wake()},
         equal(chryso_wake:next(W), chryso_wake:next(combine(chryso_wake:blocked(Reason), W)))
+    ).
+
+%% The least multiple of the period above the time, before and after zero. It
+%% is a function of the time's period alone, so every time in one period
+%% has the same tick.
+prop_one_period_shares_its_ticks() ->
+    ?FORALL(
+        {K, Period, Within},
+        ?LET(P, oneof([integer(1, 3), 200, 1000]), {integer(-3, 3), P, integer(0, P - 1)}),
+        equal((K + 1) * Period, chryso_wake:tick(K * Period + Within, Period))
     ).
 
 prop_every_case_is_reached() ->

@@ -29,9 +29,12 @@ defect that breaks it:
 - a blocked key never yields or hides a time: `next(combine(blocked(R),
   W)) = next(W)` (blocked dominating everything)
 - every constructor and the tie of two timers are reached
+- `tick/2` is the least multiple of the period after a time, so controllers
+  with one period read at the same instants whenever each started (counting
+  from the time itself)
 """.
 
--export([converged/0, wait/0, at/2, blocked/1, combine/2, next/1, view/1, all/1]).
+-export([converged/0, wait/0, at/2, blocked/1, combine/2, next/1, view/1, all/1, tick/2]).
 -export_type([wake/0, why/0, view/0]).
 
 -doc "Why a timer is set.".
@@ -91,6 +94,16 @@ all(Wakes) ->
 -spec next(Wake :: wake()) -> none | integer().
 next(#{at := none}) -> none;
 next(#{at := {T, _}}) -> T.
+
+-doc """
+The first multiple of `Period` after `Now`: when a periodic read is due.
+Controllers with one period then ask together, and a server that answers
+every waiting read from one observation does one observation's work (S39).
+""".
+-spec tick(Now :: integer(), Period :: pos_integer()) -> integer().
+tick(Now, Period) ->
+    %% `rem` takes the sign of `Now`, and monotonic time may be negative.
+    Now + Period - ((Now rem Period + Period) rem Period).
 
 -doc "The wake's one observation.".
 -spec view(Wake :: wake()) -> view().
