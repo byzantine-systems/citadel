@@ -902,16 +902,16 @@ sole_route(K, Small) ->
          || S := #{phase := P, owner := O} <- Fleet, S =/= K, S < Small, P =:= ready
         ],
         [_ = chryso_slots:release(O) || {_, ready, O} <- Others, O =/= none],
-        %% Quiet only once every release this made has finished: a slot still
-        %% draining or stopping holds the fleet's disruption budget (one at a
-        %% time), so the caller's own release would be refused `budget` (W24).
-        Disrupting = [
-            S
-         || S := #{phase := P} <- Fleet, S =/= K, P =:= draining orelse P =:= stopping
-        ],
+        %% Quiet only once every other slot has settled. One still starting
+        %% is routed to as soon as it is ready, and takes the work meant for K
+        %% (W85); one draining or stopping holds the fleet's disruption budget,
+        %% so the caller's own release would be refused `budget` (W24).
+        Unsettled =
+            [S || S := Life <- Fleet, S =/= K, not settled(Life)] ++
+                [S || S <- lists:seq(0, Small - 1), S =/= K, not is_map_key(S, Fleet)],
         Routed = only_route(K, Small),
-        Seen = #{others => Others, disrupting => Disrupting, only_route => Routed},
-        case Others =:= [] andalso Disrupting =:= [] andalso Routed of
+        Seen = #{others => Others, unsettled => Unsettled, only_route => Routed},
+        case Others =:= [] andalso Unsettled =:= [] andalso Routed of
             true -> {done, ok, Seen};
             false -> {wait, Seen}
         end
@@ -920,6 +920,11 @@ sole_route(K, Small) ->
         {done, ok, _, _} -> ok;
         {timeout, Seen, Polls} -> error({sole_route_timeout, K, Polls, Seen})
     end.
+
+%% A slot that stays as it is until someone asks: ready, or out of the routes
+%% with nothing running that its lifecycle could still adopt.
+settled(#{root := #{state := live}, phase := Phase}) -> Phase =:= ready;
+settled(#{phase := Phase}) -> lists:member(Phase, [ready, unassigned, quarantined, gone]).
 
 %% The dispatcher's newest routes input names K and no other small slot.
 only_route(K, Small) ->
