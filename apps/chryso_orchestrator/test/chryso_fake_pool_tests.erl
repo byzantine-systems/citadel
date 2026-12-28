@@ -9,7 +9,7 @@ worker mode.
 |---|---|
 | the stale check before the identity check | a_corrupt_identity_is_refused_before_a_stale_generation |
 | a stalled worker answering the round | a_stall_never_answers |
-| a page stamp taken after Root's counter | stamps_never_pass_roots_counter |
+| Root's counter moving while Root is quiet | a_quiet_root_falls_behind_its_workers |
 """.
 -include_lib("eunit/include/eunit.hrl").
 
@@ -29,7 +29,7 @@ fake_pool_test_() ->
         fun a_dropped_reply_is_lost_but_applied/1,
         fun garbage_and_torn_pages_never_crash_a_read/1,
         fun a_dead_worker_reads_stopped/1,
-        fun stamps_never_pass_roots_counter/1,
+        fun a_quiet_root_falls_behind_its_workers/1,
         fun a_hint_wakes_a_worker_with_queued_jobs/1
     ]}.
 
@@ -142,11 +142,14 @@ a_dead_worker_reads_stopped(_) ->
         ?_assertMatch({false, _}, maps:get(initialized, C))
     ].
 
-stamps_never_pass_roots_counter(_) ->
+%% Root published when the row went live, and the round came after it.
+a_quiet_root_falls_behind_its_workers(_) ->
     ok = chryso_fake_pool:want(0, 1, 5),
     {ok, 1, Ticks} = bump(0, 1),
-    #{worker := #{heartbeat_ticks := Stamp}, now := Now} = read(0),
-    [?_assert(Stamp =< Now), ?_assertEqual(Ticks, Stamp)].
+    #{worker := #{heartbeat_ticks := Stamp}} = read(0),
+    {ok, Page} = chryso_fake_pool:read_root(),
+    #{now := Now} = chryso_observe:view(chryso_root_page:knowledge(Page, [])),
+    [?_assertEqual(Ticks, Stamp), ?_assert(Now =< Stamp)].
 
 until(Pred) -> until(Pred, 100).
 until(_Pred, 0) ->

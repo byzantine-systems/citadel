@@ -43,7 +43,7 @@ controller, the fleet, the dispatcher and the sampler each paid a whole
 pool read per request, reads arrived faster than they were served under
 TCG, and a command waited behind an unbounded queue of them (S39).
 `read_request/1` answers one slot as `#{root, root_stamp, worker, seq,
-now}`, or `{refused, bad_request}` with no device read for a slot the layout
+want}`, or `{refused, bad_request}` with no device read for a slot the layout
 does not have; `slot_request/1` answers one slot's row of the snapshot with
 the snapshot's fence, refused the same way; `completions_request/0` answers
 every slot's completion window with its worker's `request_ack` and generation.
@@ -104,7 +104,6 @@ recovery from a lost wake-up, and a request on it waited 20 s and more.
     root_stamp := {non_neg_integer(), non_neg_integer(), non_neg_integer()},
     worker := chryso_slot_observe:worker(),
     seq := non_neg_integer(),
-    now := non_neg_integer(),
     want := none | #{generation := pos_integer(), identity_crc := non_neg_integer()}
 }.
 
@@ -621,10 +620,10 @@ read_answer(completions, #{completions := Answer}) ->
 
 -spec read_slot(non_neg_integer(), map()) -> read().
 read_slot(K, #{pool := Pool, knowledge := Knowledge, slots := Slots}) ->
-    {Stamp, Now} =
+    Stamp =
         case Knowledge of
-            unknown -> {{0, 0, 0}, 0};
-            #{root_generation := G, beam_incarnation := I, seq := S, now := N} -> {{G, I, S}, N}
+            unknown -> {0, 0, 0};
+            #{root_generation := G, beam_incarnation := I, seq := S} -> {G, I, S}
         end,
     #{root := Row, worker := Worker, stats := #{status_seq := Seq}} = element(K + 1, Slots),
     #{
@@ -632,7 +631,6 @@ read_slot(K, #{pool := Pool, knowledge := Knowledge, slots := Slots}) ->
         root_stamp => Stamp,
         worker => Worker,
         seq => Seq,
-        now => Now,
         want => chryso_pool_page:committed(Pool, K, tuple_size(Slots))
     }.
 

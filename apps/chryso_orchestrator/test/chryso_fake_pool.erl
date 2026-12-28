@@ -5,9 +5,9 @@ read as real `/dev/chrysopool` and `/dev/chrysostat` bytes through the
 codec, so `chryso_pool_page` and `chryso_pool_port` run unchanged against it.
 
 Identities and workers are kept as terms and rendered to pages on every
-read. Ticks are microseconds since the fake started, on one clock for Root's
-counter and the workers' heartbeat stamps, so a stamp is never later than the
-counter of a read that follows it, as on one core.
+read. Ticks are microseconds since the fake started. Root's counter is taken
+when Root publishes, so a worker that answers afterwards is stamped later than
+it for as long as Root stays quiet, as on the guest (W83).
 
 The bump restates `runtime_pool_round_decide` (`runtime_pool_device.c`), in
 its order: `bad_slot`, `dormant`, `invalid_identity`, `stale`, `exhausted`,
@@ -139,6 +139,7 @@ init(#{classes := Classes, child_base := Base}) ->
         base => Base,
         slots => Slots,
         seq => 2,
+        published => 1,
         drop => false,
         busy => false,
         held => none,
@@ -517,7 +518,7 @@ publish(K, #{slots := Slots} = S) ->
 %% Root publishes a new even sequence whenever a row changes, so a reader's
 %% newest-wins register never sees two different rows under one stamp.
 root_changed(#{seq := Seq} = S) ->
-    S#{seq := Seq + 2}.
+    S#{seq := Seq + 2, published := now(S)}.
 
 %% The slot's identity header as beam_server copies it into a snapshot: all
 %% zero before any want or commit, otherwise its fields and seal.
@@ -648,7 +649,7 @@ root_bytes(#{base := Base, slots := Slots, seq := Seq} = S) ->
         root_generation => 1,
         beam_incarnation => 1,
         seq => Seq,
-        now => now(S),
+        now => maps:get(published, S),
         cntfrq => 1000000,
         children => Children
     }).

@@ -13,14 +13,15 @@ slot's conditions. No clock and no I/O: time arrives as `{tick, Now}`.
 | `{reply, Ref, {ok, Round, Ticks} \| {refused, Why}, Mark}` | the bump's outcome; `Mark` is how many reads the engine had asked for when it sent the bump |
 | `{deadline, Ref, Mark}` | no reply in time: the bump's outcome is unknown; `Mark` as for a reply |
 
-A read is `#{read, root, root_stamp, worker, seq, now}`: the engine's read
+A read is `#{read, root, root_stamp, worker, seq}`: the engine's read
 number, Root's row and its page stamp `{root_generation, beam_incarnation,
-seq}`, the worker page as `chryso_slot_observe` reads it, the page's
-`status_seq`, and Root's counter. It may carry `want`, the identity last
-committed to the slot, which is wanted as if an intent had said so: the
-controller watches whatever the slot lifecycle started, with no message
-between them. Reads merge into newest-wins registers, so
-any order of a set of reads gives one model.
+seq}`, the worker page as `chryso_slot_observe` reads it, and the page's
+`status_seq`. It carries no counter of Root's, which moves only when Root
+publishes and so dates nothing a worker wrote (W83). It may carry `want`,
+the identity last committed to the slot, which is wanted as if an intent had
+said so: the controller watches whatever the slot lifecycle started, with no
+message between them. Reads merge into newest-wins registers, so any order
+of a set of reads gives one model.
 
 **Serving at G**: the wanted generation `G` is initialized
 (`chryso_slot_observe`). While serving, a bump is due every `round_ms`. The
@@ -28,11 +29,9 @@ open round closes before the next bump, and only once a read numbered after
 the bump's `Mark` was absorbed (the batch rule): a read from before the bump
 cannot answer it. Each such read of generation `G` answers the round, and a
 read absorbed after the bump went out but before its outcome arrived
-answers the round once it opens; a page
-whose `heartbeat_ticks` are later than Root's counter in the same read
-answers `unknown`, since one counter on one core cannot run backwards. A
-bump's outcome counts only in the window of the generation it was sent at:
-an older generation's bump moved another identity's round.
+answers the round once it opens. A bump's outcome counts only in the window
+of the generation it was sent at: an older generation's bump moved another
+identity's round.
 
 Conditions per slot, each a `chryso_cond` record at the wanted generation:
 the five of `chryso_slot_observe`, `synced` (a page of the wanted generation
@@ -63,7 +62,6 @@ restart nothing announced.
     root_stamp := {non_neg_integer(), non_neg_integer(), non_neg_integer()},
     worker := chryso_slot_observe:worker(),
     seq := non_neg_integer(),
-    now := non_neg_integer(),
     want => want()
 }.
 
@@ -82,11 +80,9 @@ restart nothing announced.
     now := non_neg_integer(),
     want := want(),
     root := chryso_stamp:register(tuple(), chryso_slot_observe:root_row()),
-    %% The newest page, with the number of the read it came from and Root's
-    %% counter in that read, so a round opened later can still be answered.
-    page := chryso_stamp:register(
-        tuple(), {chryso_slot_observe:worker(), pos_integer(), non_neg_integer()}
-    ),
+    %% The newest page, with the number of the read it came from, so a round
+    %% opened later can still be answered.
+    page := chryso_stamp:register(tuple(), {chryso_slot_observe:worker(), pos_integer()}),
     latest := chryso_stamp:register({pos_integer()}, {non_neg_integer(), non_neg_integer()}),
     window := chryso_heartbeat:window(),
     %% The bump out, if any: its reference and the generation it was sent at.
@@ -168,13 +164,12 @@ observe(#{want := Want} = Read, M) ->
     observe(maps:remove(want, Read), event({want, Want}, M));
 observe(#{read := N, root := Row, root_stamp := RootStamp, worker := Worker, seq := Seq} = Read, M) ->
     #{root := Root, page := Page, latest := Latest, last_read := Last} = M,
-    RootNow = maps:get(now, Read),
     Page1 =
         case Worker of
             #{generation := G} ->
-                chryso_stamp:merge(Page, chryso_stamp:known({G, Seq}, {Worker, N, RootNow}));
+                chryso_stamp:merge(Page, chryso_stamp:known({G, Seq}, {Worker, N}));
             dormant ->
-                chryso_stamp:merge(Page, chryso_stamp:known({0, 0}, {dormant, N, RootNow}));
+                chryso_stamp:merge(Page, chryso_stamp:known({0, 0}, {dormant, N}));
             _ ->
                 Page
         end,
@@ -193,28 +188,26 @@ observe(#{read := N, root := Row, root_stamp := RootStamp, worker := Worker, seq
 %% A read after the open round's bump answers it. The window keeps the join
 %% of a round's answers, so answering twice or out of order changes nothing.
 -spec answer(read(), model()) -> model().
-answer(#{read := N, worker := Worker, now := RootNow}, #{window := W} = M) ->
+answer(#{read := N, worker := Worker}, #{window := W} = M) ->
     case {chryso_heartbeat:phase(W), M} of
         {in_round, #{round_mark := Mark}} when N > Mark ->
-            M#{window := chryso_heartbeat:step({answer, facts(Worker, RootNow)}, W)};
+            M#{window := chryso_heartbeat:step({answer, facts(Worker)}, W)};
         _ ->
             M
     end.
 
-%% What a page tells the window: nothing when torn or invalid, or when it is
-%% stamped after Root's counter in the same read.
--spec facts(chryso_slot_observe:worker(), non_neg_integer()) -> unknown | chryso_heartbeat:facts().
-facts(#{heartbeat_ticks := T}, RootNow) when T > RootNow -> unknown;
-facts(#{generation := _} = Worker, _RootNow) -> Worker;
-facts(_Worker, _RootNow) -> unknown.
+%% What a page tells the window: nothing when torn, invalid or dormant.
+-spec facts(chryso_slot_observe:worker()) -> unknown | chryso_heartbeat:facts().
+facts(#{generation := _} = Worker) -> Worker;
+facts(_Worker) -> unknown.
 
 %% A round just opened is answered by the newest page if it came from a read
 %% made after the bump: that read was absorbed before the round opened.
 -spec catch_up(model()) -> model().
 catch_up(#{page := Page, round_mark := Mark, window := W} = M) ->
     case {chryso_heartbeat:phase(W), chryso_stamp:view(Page)} of
-        {in_round, {_, {Worker, N, RootNow}}} when N > Mark ->
-            M#{window := chryso_heartbeat:step({answer, facts(Worker, RootNow)}, W)};
+        {in_round, {_, {Worker, N}}} when N > Mark ->
+            M#{window := chryso_heartbeat:step({answer, facts(Worker)}, W)};
         _ ->
             M
     end.
@@ -334,7 +327,7 @@ observed(#{root := Root, page := Page, want := Want}) ->
         worker =>
             case chryso_stamp:view(Page) of
                 unknown -> torn;
-                {_, {Worker, _, _}} -> Worker
+                {_, {Worker, _}} -> Worker
             end,
         want => Want
     },
