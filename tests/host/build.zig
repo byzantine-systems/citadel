@@ -62,9 +62,20 @@ const Suite = struct {
     lionsos: bool = false,
     // Links libhegel and runs as a glibc executable (see the header).
     hegel: bool = false,
-    // Replays the Quint spec's corpus from -Dquint-traces (`--replay DIR`),
-    // and is skipped without it.
-    replay: bool = false,
+    // Replays a Quint spec's corpus (`--replay DIR`), and is skipped without it.
+    replay: ?Corpus = null,
+    // Links the DRBG subset of the BearSSL tree at -Dbearssl-src, and is
+    // skipped without it.
+    bearssl: bool = false,
+};
+
+/// Each corpus comes from the option of the same name.
+const Corpus = enum { @"quint-traces", @"quint-rng-traces" };
+
+// The files the root build.zig compiles into libbearssl_drbg.a.
+const bearssl_drbg = [_][]const u8{
+    "src/rand/hmac_drbg.c", "src/mac/hmac.c",      "src/hash/sha2small.c",
+    "src/codec/enc32be.c",  "src/codec/dec32be.c",
 };
 
 const suites = [_]Suite{
@@ -92,7 +103,7 @@ const suites = [_]Suite{
     // The composition main.c performs, built from every pure Root unit it uses.
     .{ .name = "root_fallback", .traces = "root-traces", .source = "root/suite_root_fallback.c", .unit_dir = "../../src/pd/root", .extra_include_dirs = &.{ "../../src/pd/root/policy", "../../src/lib/abi" }, .generated_abi = true, .extra_flags = &abi_flags, .sources = &.{ "prop.c", "root/root_sut.c", "../../src/pd/root/restart_plan.c", "../../src/pd/root/spec.c", "../../src/pd/root/command.c", "../../src/pd/root/status.c", "../../src/lib/abi/spec_writer.c" }, .units = &.{} },
     // The same composition held to the Quint spec's traces (specs/root).
-    .{ .name = "root_quint", .replay = true, .source = "root/suite_root_quint.c", .unit_dir = "../../src/pd/root", .extra_include_dirs = &.{ "../../src/pd/root/policy", "../../src/lib/abi" }, .generated_abi = true, .extra_flags = &abi_flags, .sources = &.{ "root/root_sut.c", "../../src/pd/root/restart_plan.c", "../../src/pd/root/spec.c", "../../src/pd/root/command.c", "../../src/pd/root/status.c", "../../src/lib/abi/spec_writer.c" }, .units = &.{} },
+    .{ .name = "root_quint", .replay = .@"quint-traces", .source = "root/suite_root_quint.c", .unit_dir = "../../src/pd/root", .extra_include_dirs = &.{ "../../src/pd/root/policy", "../../src/lib/abi" }, .generated_abi = true, .extra_flags = &abi_flags, .sources = &.{ "root/root_sut.c", "../../src/pd/root/restart_plan.c", "../../src/pd/root/spec.c", "../../src/pd/root/command.c", "../../src/pd/root/status.c", "../../src/lib/abi/spec_writer.c" }, .units = &.{} },
     .{ .name = "root_command", .source = "root/suite_root_command.c", .unit_dir = "../../src/pd/root", .extra_include_dirs = &.{"../../src/pd/root/policy"}, .generated_abi = true, .extra_flags = &abi_flags, .sources = &.{"../../src/pd/root/command.c"}, .units = &.{} },
     .{ .name = "identity_gate", .source = "worker/suite_identity_gate.c", .unit_dir = "../../src/pd/worker/native", .extra_include_dirs = &.{"../../src/lib/abi"}, .generated_abi = true, .extra_flags = &abi_flags, .sources = &.{ "prop.c", "../../src/pd/worker/native/identity_gate.c", "../../src/lib/abi/identity_writer.c" }, .units = &.{} },
     // The timing fixtures' sample summaries (B6.11), against qsort and a 128-bit reference.
@@ -116,6 +127,9 @@ const suites = [_]Suite{
     .{ .name = "restart_layout", .source = "beam/restart/suite_restart_layout.c", .unit_dir = "../../src/pd/beam/restart", .units = &.{} },
     .{ .name = "rng_select", .source = "beam/security/suite_rng_select.c", .unit_dir = "../../src/pd/beam/security", .units = &.{"rng_select.c"} },
     .{ .name = "rng_health", .source = "lib/entropy/suite_rng_health.c", .unit_dir = "../../src/lib/entropy", .extra_flags = &abi_flags, .sources = &.{ "prop.c", "../../src/lib/entropy/rng_health.c" }, .units = &.{} },
+    // The DRBG key's life held to the Quint spec's traces (specs/rng).
+    .{ .name = "rng_quint", .replay = .@"quint-rng-traces", .source = "beam/security/suite_rng_quint.c", .unit_dir = "../../src/pd/beam/security", .extra_include_dirs = &.{"../../src/lib/entropy"}, .extra_flags = &abi_flags, .sources = &.{"../../src/pd/beam/security/rng_state.c"}, .units = &.{} },
+    .{ .name = "rng_drbg", .bearssl = true, .generated_abi = true, .source = "beam/security/suite_rng_drbg.c", .unit_dir = "../../src/pd/beam/security", .extra_include_dirs = &.{"../../src/lib/entropy"}, .extra_flags = &abi_flags, .sources = &.{ "prop.c", "../../src/pd/beam/security/rng_drbg.c", "../../src/pd/beam/security/rng_state.c", "../../src/pd/beam/security/rng_status.c" }, .units = &.{} },
     .{ .name = "tcp_logic", .source = "beam/io/network/suite_tcp_logic.c", .unit_dir = "../../src/pd/beam/io/network", .units = &.{} },
     .{ .name = "tcp_state", .source = "beam/io/network/suite_tcp_state.c", .unit_dir = "../../src/pd/beam/io/network", .units = &.{} },
     .{ .name = "exit_cause", .source = "lib/abi/suite_exit_cause.c", .unit_dir = "../../src/lib/abi", .extra_flags = &abi_flags, .units = &.{} },
@@ -163,7 +177,11 @@ pub fn build(b: *std.Build) void {
     const lionsos_src = b.option([]const u8, "lionsos-src", "LionsOS tree, for suites over its pure headers");
     const hegel = b.option([]const u8, "hegel", "libhegel prefix (include/hegel.h, lib/libhegel_c.a), for the Hegel suites");
     const glibc = b.option([]const u8, "glibc", "glibc prefix whose loader runs the Hegel suites");
-    const quint_traces = b.option([]const u8, "quint-traces", "Quint spec corpus as .lines (.#quint-root-lines), for the replay suites");
+    const corpora = std.enums.EnumFieldStruct(Corpus, ?[]const u8, null){
+        .@"quint-traces" = b.option([]const u8, "quint-traces", "Root's Quint spec corpus as .lines (.#quint-root-lines)"),
+        .@"quint-rng-traces" = b.option([]const u8, "quint-rng-traces", "The RNG's Quint spec corpus as .lines (.#quint-rng-lines)"),
+    };
+    const bearssl_src = b.option([]const u8, "bearssl-src", "BearSSL tree (.#bearssl-src), for the DRBG suite");
     const gnu = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu });
     for (variants) |variant| {
         for (suites) |suite| {
@@ -174,7 +192,10 @@ pub fn build(b: *std.Build) void {
             else
                 continue;
             if (suite.hegel and (hegel == null or glibc == null or !linux)) continue;
-            if (suite.replay and quint_traces == null) continue;
+            const corpus: ?[]const u8 = if (suite.replay) |which| switch (which) {
+                inline else => |tag| @field(corpora, @tagName(tag)) orelse continue,
+            } else null;
+            if (suite.bearssl and bearssl_src == null) continue;
             const exe = b.addExecutable(.{
                 .name = b.fmt("suite_{s}_{s}", .{ suite.name, variant.suffix }),
                 .linkage = if (suite.hegel) .dynamic else if (linux) .static else null,
@@ -204,6 +225,14 @@ pub fn build(b: *std.Build) void {
             exe.root_module.addIncludePath(owner_dir);
             for (suite.extra_include_dirs) |dir| exe.root_module.addIncludePath(b.path(dir));
             if (suite.generated_abi) exe.root_module.addIncludePath(generated_abi);
+            if (suite.bearssl) {
+                // Vendored sources, so neither our warnings nor our C standard apply.
+                const root: std.Build.LazyPath = .{ .cwd_relative = bearssl_src.? };
+                exe.root_module.addSystemIncludePath(root.path(b, "inc"));
+                exe.root_module.addIncludePath(root.path(b, "src"));
+                // BearSSL calls its hash vtable through cast function pointers.
+                exe.root_module.addCSourceFiles(.{ .root = root, .files = &bearssl_drbg, .flags = &.{"-fno-sanitize=function"} });
+            }
             if (suite.hegel) {
                 // A system path: hegel.h is generated, and need not be clean under our warnings.
                 exe.root_module.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ hegel.?, "include" }) });
@@ -218,10 +247,10 @@ pub fn build(b: *std.Build) void {
                 break :blk loader;
             } else b.addRunArtifact(exe);
             if (suite.vectors) run.addDirectoryArg(golden_vectors);
-            if (suite.replay) {
+            if (corpus) |dir| {
                 // The directory is hashed, so a new corpus reruns the suite.
                 run.addArg("--replay");
-                run.addDirectoryArg(.{ .cwd_relative = quint_traces.? });
+                run.addDirectoryArg(.{ .cwd_relative = dir });
             }
             run.expectExitCode(0);
             test_step.dependOn(&run.step);
