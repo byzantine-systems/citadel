@@ -109,6 +109,28 @@
           jq -S 'del(."#meta".timestamp, ."#meta".description)' "$f" > ${dir}/itf/$(basename "$f")
         done
       '';
+      # The converters with the ITF reader they share.
+      converters = pkgs.lib.fileset.toSource {
+        root = ../nix;
+        fileset = pkgs.lib.fileset.unions [
+          ../nix/itf.py
+          ../nix/itf-to-root-lines.py
+        ];
+      };
+      # Converted twice so a conversion that depends on anything but its input
+      # fails here.
+      toLines =
+        name: script: traces:
+        pkgs.runCommand "chrysopolis-${name}"
+          {
+            nativeBuildInputs = [ pkgs.python3 ];
+          }
+          ''
+            python3 ${converters}/${script} ${traces} $TMPDIR/first
+            python3 ${converters}/${script} ${traces} $TMPDIR/second
+            diff -r $TMPDIR/first $TMPDIR/second
+            cp -r $TMPDIR/first $out
+          '';
     in
     {
       packages.quint-traces =
@@ -133,19 +155,10 @@
           '';
 
       # The corpus as the lines tests/host's replay reads, since the host
-      # suites have no JSON reader. Converted twice so a conversion that
-      # depends on anything but its input fails here.
+      # suites have no JSON reader.
       packages.quint-root-lines =
-        pkgs.runCommand "chrysopolis-quint-root-lines"
-          {
-            nativeBuildInputs = [ pkgs.python3 ];
-          }
-          ''
-            python3 ${../nix/itf-to-root-lines.py} ${config.packages.quint-traces} $TMPDIR/first
-            python3 ${../nix/itf-to-root-lines.py} ${config.packages.quint-traces} $TMPDIR/second
-            diff -r $TMPDIR/first $TMPDIR/second
-            cp -r $TMPDIR/first $out
-          '';
+        toLines "quint-root-lines" "itf-to-root-lines.py"
+          config.packages.quint-traces;
 
       checks.quint-spec =
         pkgs.runCommand "chrysopolis-quint-spec"
