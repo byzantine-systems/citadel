@@ -5,6 +5,7 @@
 #include "check.h"
 
 #include <chrysopolis/beam_memory.h>
+#include <chrysopolis/beam_random.h>
 #include <chrysopolis/orchestrator_abi.h>
 #include <chrysopolis/pool_control.h>
 #include <chrysopolis/root_control.h>
@@ -16,6 +17,7 @@
 /* Second inclusions go through macros so include sorting keeps them; each
  * must be a no-op behind its guard. */
 #define ABI_HEADER_MEMORY <chrysopolis/beam_memory.h>
+#define ABI_HEADER_RANDOM <chrysopolis/beam_random.h>
 #define ABI_HEADER_ORCHESTRATOR <chrysopolis/orchestrator_abi.h>
 #define ABI_HEADER_POOL <chrysopolis/pool_control.h>
 #define ABI_HEADER_ROOT_CONTROL <chrysopolis/root_control.h>
@@ -24,6 +26,7 @@
 #define ABI_HEADER_PROTOCOL <chrysopolis/worker_protocol.h>
 #define ABI_HEADER_STATUS <chrysopolis/worker_status.h>
 #include ABI_HEADER_MEMORY
+#include ABI_HEADER_RANDOM
 #include ABI_HEADER_ORCHESTRATOR
 #include ABI_HEADER_POOL
 #include ABI_HEADER_ROOT_CONTROL
@@ -47,6 +50,10 @@ static_assert(offsetof(chryso_arena_status, map_start) == 160);
 static_assert(offsetof(chryso_arena_status, map_top) == 168);
 static_assert(offsetof(chryso_arena_status, zeroed_pages) == 200);
 static_assert(offsetof(chryso_arena_status, reserved) == 208);
+static_assert(sizeof(chryso_rng_status) == 128);
+static_assert(offsetof(chryso_rng_status, quality) == 10);
+static_assert(offsetof(chryso_rng_status, incarnation) == 16);
+static_assert(offsetof(chryso_rng_status, until_reseed) == 80);
 static_assert(sizeof(chryso_pool_command) == 320);
 static_assert(offsetof(chryso_pool_command, slot) == 12);
 static_assert(offsetof(chryso_pool_command, generation) == 16);

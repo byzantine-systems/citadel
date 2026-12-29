@@ -75,6 +75,13 @@ pub const headers = [_]Header{
         .records = &.{ "PoolCommand", "PoolReply", "PoolEmptyBody", "PoolCommitBody", "PoolAckBody" },
         .checkers = &.{ "pool_command", "pool_reply", "pool_empty_body", "pool_commit_body", "pool_ack_body", "pool_publish_body" },
     },
+    .{
+        .name = "beam_random.h",
+        .guard = "CHRYSOPOLIS_BEAM_RANDOM_H",
+        .summary = "beam_server's entropy status, read by BEAM through /dev/chrysorng.",
+        .records = &.{"RngStatus"},
+        .checkers = &.{"rng_status"},
+    },
 };
 
 comptime {
@@ -794,6 +801,11 @@ test "rendering is deterministic and carries the pinned layout" {
             "static_assert(sizeof(chryso_pool_reply) == 64);",
             "chryso_check_pool_command(const uint8_t *bytes, size_t len)",
             "chryso_check_pool_reply(const uint8_t *bytes, size_t len)",
+        } },
+        .{ .header = 8, .snippets = &.{
+            "static_assert(sizeof(chryso_rng_status) == 128);",
+            "static_assert(offsetof(chryso_rng_status, reserved) == 88);",
+            "chryso_check_rng_status(const uint8_t *bytes, size_t len)",
         } },
     };
     for (expected) |case| {

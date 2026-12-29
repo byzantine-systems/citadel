@@ -40,6 +40,7 @@ pub const magic = struct {
     pub const erts_args = wireMagic("ERTSARG1");
     pub const pool_command = wireMagic("CHRYPOC1");
     pub const pool_reply = wireMagic("CHRYPOR1");
+    pub const rng = wireMagic("CHRYRNG1");
 };
 
 pub const RootChildWireState = enum(u8) {
@@ -137,6 +138,30 @@ pub const ArenaCall = enum(u16) {
     mmap = 2,
     munmap = 3,
     mprotect = 4,
+};
+
+/// `RngStatus.quality`: what the strongest accepted entropy source was worth.
+/// Unseeded means the DRBG has no key and answers nothing.
+pub const RngQuality = enum(u16) {
+    unseeded = 0,
+    degraded = 1,
+    healthy = 2,
+};
+
+/// `RngStatus.source`: that source. The fallback mixes a counter and a clock.
+pub const RngSource = enum(u16) {
+    none = 0,
+    jitter = 1,
+    fallback = 2,
+};
+
+/// `RngStatus.health`: the newest report's verdict from its provider's tests.
+pub const RngHealth = enum(u16) {
+    ok = 0,
+    incomplete = 1,
+    stuck = 2,
+    skewed = 3,
+    periodic = 4,
 };
 
 /// `ErtsArg.flag`: an ERTS allocator flag a test image may add. `none` marks an
@@ -821,6 +846,26 @@ pub const ArenaStatus = extern struct {
     reserved: [48]u8 = [_]u8{0} ** 48,
 };
 
+/// beam_server's entropy status, one record per open of /dev/chrysorng. It
+/// says how the DRBG was keyed and how often, and never holds a seed, a sample,
+/// DRBG state or output. Counters saturate and cover one BEAM incarnation.
+/// `reports` counts provider reports by verdict: accepted (each one a key
+/// update), overrun, unhealthy, empty, short. `until_reseed` is the charge left
+/// before the next reseed attempt, in bytes.
+pub const RngStatus = extern struct {
+    magic: u64,
+    version: u16,
+    quality: u16,
+    source: u16,
+    health: u16,
+    incarnation: u64,
+    reports: [5]u64,
+    requests: u64,
+    bytes: u64,
+    until_reseed: u64,
+    reserved: [40]u8 = [_]u8{0} ** 40,
+};
+
 pub const ErtsArg = extern struct {
     flag: u32,
     reserved: u32 = 0,
@@ -982,6 +1027,7 @@ comptime {
         WorkerStatus,     JournalHeader,        JournalEntry,   JournalPage,
         ArenaStatus,      ErtsArg,              ErtsArgs,       PoolCommand,
         PoolReply,        PoolEmptyBody,        PoolCommitBody, PoolAckBody,
+        RngStatus,
     }) |T| assertNoImplicitPadding(T);
 }
 
@@ -994,6 +1040,7 @@ pub fn validate(diagnostic: *Diagnostic) !void {
         WorkerStatus,     JournalHeader,        JournalEntry,   JournalPage,
         ArenaStatus,      ErtsArg,              ErtsArgs,       PoolCommand,
         PoolReply,        PoolEmptyBody,        PoolCommitBody, PoolAckBody,
+        RngStatus,
     }) |T| try validateReservedDefaults(T, diagnostic);
     if (@sizeOf(RootStatusPage) != 16384 or @offsetOf(RootStatusPage, "events") != 5048) {
         diagnostic.* = .{ .path = "RootStatusPage", .invariant = "size and event offset" };
@@ -1052,6 +1099,9 @@ test "wire records have pinned sizes and offsets" {
     try std.testing.expectEqual(@as(usize, 256), @sizeOf(PoolAckBody));
     try std.testing.expectEqual(@sizeOf(JournalEntry), @sizeOf(PoolCommitBody));
     try std.testing.expectEqual(@as(usize, 256), @sizeOf(ArenaStatus));
+    try std.testing.expectEqual(@as(usize, 128), @sizeOf(RngStatus));
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(RngStatus, "reports"));
+    try std.testing.expectEqual(@as(usize, 88), @offsetOf(RngStatus, "reserved"));
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(ErtsArg));
     try std.testing.expectEqual(@as(usize, 128), @sizeOf(ErtsArgs));
     try std.testing.expectEqual(@as(usize, 16), @offsetOf(ErtsArgs, "entries"));

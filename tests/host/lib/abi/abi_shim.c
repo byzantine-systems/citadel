@@ -3,6 +3,7 @@
 #include "abi_shim.h"
 
 #include <chrysopolis/beam_memory.h>
+#include <chrysopolis/beam_random.h>
 #include <chrysopolis/pool_control.h>
 #include <chrysopolis/root_control.h>
 #include <chrysopolis/worker_identity.h>
@@ -52,6 +53,9 @@ uint8_t abi_shim_check(const char *name, size_t name_len, const uint8_t *bytes,
   }
   if (name_is(name, name_len, "arena_status")) {
     return chryso_check_arena_status(bytes, len);
+  }
+  if (name_is(name, name_len, "rng_status")) {
+    return chryso_check_rng_status(bytes, len);
   }
   if (name_is(name, name_len, "erts_args")) {
     return chryso_check_erts_args(bytes, len);

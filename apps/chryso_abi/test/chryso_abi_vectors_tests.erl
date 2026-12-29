@@ -129,6 +129,7 @@ checker(<<"pool_commit_body">>) -> pool_commit_body;
 checker(<<"pool_ack_body">>) -> pool_ack_body;
 checker(<<"pool_publish_body">>) -> pool_publish_body;
 checker(<<"arena_status">>) -> arena_status;
+checker(<<"rng_status">>) -> rng_status;
 checker(<<"erts_args">>) -> erts_args;
 checker(<<"worker_identity">>) -> worker_identity;
 checker(<<"worker_status">>) -> worker_status;
@@ -160,6 +161,7 @@ check(pool_commit_body, B, _) -> chryso_abi_codec:check_pool_commit_body(B);
 check(pool_ack_body, B, _) -> chryso_abi_codec:check_pool_ack_body(B);
 check(pool_publish_body, B, _) -> chryso_abi_codec:check_pool_publish_body(B);
 check(arena_status, B, _) -> chryso_abi_codec:check_arena_status(B);
+check(rng_status, B, _) -> chryso_abi_codec:check_rng_status(B);
 check(erts_args, B, _) -> chryso_abi_codec:check_erts_args(B);
 check(worker_identity, B, _) -> chryso_abi_codec:check_worker_identity(B);
 check(worker_status, B, _) -> chryso_abi_codec:check_worker_status(B);
@@ -192,6 +194,7 @@ decode(pool_commit_body, B) -> chryso_abi_codec:decode_pool_commit_body(B);
 decode(pool_ack_body, B) -> chryso_abi_codec:decode_pool_ack_body(B);
 decode(pool_publish_body, B) -> chryso_abi_codec:decode_pool_publish_body(B);
 decode(arena_status, B) -> chryso_abi_codec:decode_arena_status(B);
+decode(rng_status, B) -> chryso_abi_codec:decode_rng_status(B);
 decode(erts_args, B) -> chryso_abi_codec:decode_erts_args(B);
 decode(worker_identity, B) -> chryso_abi_codec:decode_worker_identity(B);
 decode(worker_status, B) -> chryso_abi_codec:decode_worker_status(B);
@@ -220,6 +223,8 @@ roundtrip(pool_publish_body, B) ->
     chryso_abi_codec:journal_entry_to_binary(chryso_abi_codec:journal_entry_from_binary(B));
 roundtrip(arena_status, B) ->
     chryso_abi_codec:arena_status_to_binary(chryso_abi_codec:arena_status_from_binary(B));
+roundtrip(rng_status, B) ->
+    chryso_abi_codec:rng_status_to_binary(chryso_abi_codec:rng_status_from_binary(B));
 roundtrip(erts_args, B) ->
     chryso_abi_codec:erts_args_to_binary(chryso_abi_codec:erts_args_from_binary(B));
 roundtrip(worker_identity, B) ->

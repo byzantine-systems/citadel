@@ -15,6 +15,7 @@ checkers() ->
         ctl_command,
         ctl_reply,
         arena_status,
+        rng_status,
         erts_args,
         pool_command,
         pool_reply,
@@ -167,6 +168,19 @@ page(arena_status) ->
         hole_pages => 1,
         none_pages => 4,
         zeroed_pages => 12
+    });
+page(rng_status) ->
+    chryso_abi_codec:rng_status_to_binary(#{
+        magic => ?CHRYSO_MAGIC_RNG,
+        version => ?CHRYSO_ABI_VERSION,
+        quality => ?CHRYSO_RNG_QUALITY_DEGRADED,
+        source => ?CHRYSO_RNG_SOURCE_FALLBACK,
+        health => ?CHRYSO_RNG_HEALTH_PERIODIC,
+        incarnation => 2,
+        reports => [1, 0, 3, 0, 0],
+        requests => 5,
+        bytes => 40,
+        until_reseed => 16#b000
     });
 page(erts_args) ->
     Unused = #{flag => ?CHRYSO_ERTS_FLAG_NONE, value => 0},
