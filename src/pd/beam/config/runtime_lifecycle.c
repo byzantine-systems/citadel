@@ -103,7 +103,9 @@ runtime_status_t runtime_lifecycle_start(void) {
   }
   runtime_libc_init(network_enabled);
   runtime_syscalls_register();
-  rng_init();
+  if (!rng_init()) {
+    return RUNTIME_STATUS_ENTROPY;
+  }
 
   status = thread_init();
   if (status != RUNTIME_STATUS_OK) {

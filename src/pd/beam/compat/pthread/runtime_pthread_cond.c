@@ -93,13 +93,13 @@ int pthread_cond_timedwait(pthread_cond_t *cond, pthread_mutex_t *mutex,
   /* ERTS uses CLOCK_REALTIME deadlines; older callers can still pass a
    * monotonic deadline. Only a realtime value can exceed the base epoch. */
   clockid_t clock =
-      runtime_deadline_is_realtime(abstime, RNG_REALTIME_BASE_EPOCH)
+      runtime_deadline_is_realtime(abstime, rng_realtime_epoch_sec)
           ? CLOCK_REALTIME
           : CLOCK_MONOTONIC;
   uint64_t deadline_ns = runtime_timespec_ns(abstime);
   if (clock == CLOCK_REALTIME) {
-    deadline_ns = runtime_realtime_to_monotonic_ns(
-        deadline_ns, RNG_REALTIME_BASE_EPOCH + rng_realtime_offset_sec);
+    deadline_ns =
+        runtime_realtime_to_monotonic_ns(deadline_ns, rng_realtime_base_sec());
   }
 
   struct timespec now = {};

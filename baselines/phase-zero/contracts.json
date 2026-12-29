@@ -201,7 +201,7 @@
       "beam_server restarts with fresh writable state",
       "the Erlang shell becomes ready after each restart",
       "RNG initialization succeeds",
-      "RNG fingerprints, rand bytes, references, and urandom bytes differ across boots",
+      "digests of rand bytes, references and urandom bytes differ across boots, and no random byte is printed",
       "every boot-group scenario runs in one derivation, concurrently except rng-smoke",
       "a framed probe run is accepted whole and a planted CRC change is refused as damaged"
     ],
@@ -224,10 +224,8 @@
       "ROOT|restart|child=5|count=1",
       "BEAM|boot|generation=2|bss-counter=1",
       "BEAM_MARK_AFTER|absent",
-      "RNG|source=",
-      "RNG_BYTES|",
-      "RNG_REF|",
-      "RNG_URANDOM|",
+      "RNG|quality=healthy|source=jitter|health=ok",
+      "@@CHRYSO|RNG_SAMPLE.BOOT",
       "@@CHRYSO|FCHECK.CONTROL"
     ],
     "forbidden_markers": [

@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import re
 
-from chryso_testbed import probes
+from chryso_testbed import probes, rng
 from chryso_testbed.console import Hit
 from chryso_testbed.machine import Machine
 from chryso_testbed.scenario import BEAM_FAULTS_EXPECTED, Context, registry
@@ -170,24 +169,44 @@ async def beam_restart(ctx: Context) -> None:
         probes.require_absent(m, r"ROOT\|giveup", "Root gave up on a child")
 
 
+# --- entropy ----------------------------------------------------------------------
+
+
+async def rng_boot(ctx: Context, m: Machine) -> rng.Boot:
+    """The boot line, then a shell with the probes loaded."""
+    line = await m.console.wait(rng.BOOT_LINE)
+    banner = await m.console.wait("Eshell")
+    await probes.load_test_modules(m, ctx.settings.test_modules, banner)
+    return rng.Boot.parse(line.text)
+
+
+def require_law(m: Machine, violations: list[str]) -> None:
+    if violations:
+        raise m.console.fail("; ".join(violations))
+
+
 @registry.scenario("rng-smoke", group=GROUP, timeout=1200, exclusive=True)
 async def rng_smoke(ctx: Context) -> None:
-    """Two boots: the RNG fingerprint and every sampled value must differ."""
-    patterns = {
-        "fingerprint": r"RNG\|source=\S+\|fp=([0-9a-f]+)",
-        "rand:bytes": r"RNG_BYTES\|(\S+)",
-        "make_ref": r"RNG_REF\|(\S+)",
-        "urandom": r"RNG_URANDOM\|(\S+)",
-    }
+    """Two boots: both are seeded by jitter, and every sampled value differs.
+    The guest prints digests, so no random byte reaches the console."""
     samples: list[dict[str, str]] = []
     for boot in (1, 2):
         async with ctx.step(f"boot {boot}"), ctx.boot("test-image") as m, asyncio.timeout(450):
-            await m.console.wait(r"RNG\|source=")
-            banner = await m.console.wait("Eshell")
-            await probes.load_test_modules(m, ctx.settings.test_modules, banner)
-            await probes.call(m, "chryso_rng:sample().", r"RNG_URANDOM\|")
-            text = m.console.text().decode("utf-8", "replace")
-            samples.append({k: re.findall(p, text)[-1] for k, p in patterns.items()})
+            line = await rng_boot(ctx, m)
+            await probes.run_probe(
+                m,
+                "chryso_rng:device(boot).",
+                "RNG_DEV.BOOT",
+                ("short_read", "size", "magic", "second_read", "open_write"),
+            )
+            status = await probes.run(m, "chryso_rng:status(boot).", "RNG_STATUS.BOOT")
+            (seen,) = probes.records(status, "status")
+            require_law(m, rng.clean_boot(line, rng.Status.of(seen)))
+            sampled = await probes.run(m, "chryso_rng:sample(boot).", "RNG_SAMPLE.BOOT")
+            (sample,) = probes.records(sampled, "sample")
+            samples.append(dict(sample.fields))
     first, second = samples
-    if same := [k for k in patterns if first[k] == second[k]]:
-        raise AssertionError(f"identical across boots: {same} ({first})")
+    if set(first) != {"rand", "ref", "urandom"}:
+        raise AssertionError(f"unexpected samples: {sorted(first)}")
+    if same := [k for k in first if first[k] == second[k]]:
+        raise AssertionError(f"identical across boots: {same}")

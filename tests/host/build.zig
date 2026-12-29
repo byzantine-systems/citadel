@@ -125,7 +125,6 @@ const suites = [_]Suite{
     .{ .name = "ctl_device_hegel", .source = "beam/control/suite_ctl_device.c", .unit_dir = "../../src/pd/beam/control", .generated_abi = true, .hegel = true, .extra_flags = &ctl_hegel_flags, .sources = &.{ "prop.c", "hegel_prop.c", "../../src/pd/beam/control/runtime_ctl_device.c", "../../src/pd/beam/control/runtime_owner.c" }, .units = &.{} },
     .{ .name = "snapshot", .source = "beam/restart/suite_snapshot.c", .unit_dir = "../../src/pd/beam/restart", .units = &.{"beam_snapshot_codec.c"} },
     .{ .name = "restart_layout", .source = "beam/restart/suite_restart_layout.c", .unit_dir = "../../src/pd/beam/restart", .units = &.{} },
-    .{ .name = "rng_select", .source = "beam/security/suite_rng_select.c", .unit_dir = "../../src/pd/beam/security", .units = &.{"rng_select.c"} },
     .{ .name = "rng_health", .source = "lib/entropy/suite_rng_health.c", .unit_dir = "../../src/lib/entropy", .extra_flags = &abi_flags, .sources = &.{ "prop.c", "../../src/lib/entropy/rng_health.c" }, .units = &.{} },
     // The DRBG key's life held to the Quint spec's traces (specs/rng).
     .{ .name = "rng_quint", .replay = .@"quint-rng-traces", .source = "beam/security/suite_rng_quint.c", .unit_dir = "../../src/pd/beam/security", .extra_include_dirs = &.{"../../src/lib/entropy"}, .extra_flags = &abi_flags, .sources = &.{"../../src/pd/beam/security/rng_state.c"}, .units = &.{} },

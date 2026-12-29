@@ -61,7 +61,7 @@ long runtime_sys_futex(va_list ap) {
     const unsigned ch = timer_config.driver_id;
     const uint64_t target = runtime_futex_deadline(
         op, runtime_timespec_ns(timeout), sddf_timer_time_now(ch),
-        RNG_REALTIME_BASE_EPOCH + rng_realtime_offset_sec);
+        rng_realtime_base_sec());
     while (__atomic_load_n(uaddr, __ATOMIC_ACQUIRE) == val) {
       if (sddf_timer_time_now(ch) >= target) {
         runtime_trace(runtime_trace_futex_timeout, (int64_t)(uintptr_t)uaddr,
