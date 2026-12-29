@@ -141,6 +141,8 @@ const beam_include_dirs = [_][]const u8{
     "src/lib/abi",
     // The journal behind PUBLISH_REQUEST.
     "src/lib/journal",
+    // The jitter health tests.
+    "src/lib/entropy",
 };
 
 // Build + install one sDDF component PD: its sources, the shared sDDF includes,
@@ -744,6 +746,8 @@ pub fn build(b: *std.Build) void {
     // fixture and tests/host, back /dev/chrysopool's request ops.
     glue.root_module.addCSourceFile(.{ .file = b.path("src/lib/abi/identity_writer.c"), .flags = glue_flags });
     glue.root_module.addCSourceFile(.{ .file = b.path("src/lib/journal/journal.c"), .flags = glue_flags });
+    // The jitter health tests, shared with tests/host.
+    glue.root_module.addCSourceFile(.{ .file = b.path("src/lib/entropy/rng_health.c"), .flags = glue_flags });
 
     if (diagnostic) {
         glue.root_module.addCSourceFile(.{

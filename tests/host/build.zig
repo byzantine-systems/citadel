@@ -115,6 +115,7 @@ const suites = [_]Suite{
     .{ .name = "snapshot", .source = "beam/restart/suite_snapshot.c", .unit_dir = "../../src/pd/beam/restart", .units = &.{"beam_snapshot_codec.c"} },
     .{ .name = "restart_layout", .source = "beam/restart/suite_restart_layout.c", .unit_dir = "../../src/pd/beam/restart", .units = &.{} },
     .{ .name = "rng_select", .source = "beam/security/suite_rng_select.c", .unit_dir = "../../src/pd/beam/security", .units = &.{"rng_select.c"} },
+    .{ .name = "rng_health", .source = "lib/entropy/suite_rng_health.c", .unit_dir = "../../src/lib/entropy", .extra_flags = &abi_flags, .sources = &.{ "prop.c", "../../src/lib/entropy/rng_health.c" }, .units = &.{} },
     .{ .name = "tcp_logic", .source = "beam/io/network/suite_tcp_logic.c", .unit_dir = "../../src/pd/beam/io/network", .units = &.{} },
     .{ .name = "tcp_state", .source = "beam/io/network/suite_tcp_state.c", .unit_dir = "../../src/pd/beam/io/network", .units = &.{} },
     .{ .name = "exit_cause", .source = "lib/abi/suite_exit_cause.c", .unit_dir = "../../src/lib/abi", .extra_flags = &abi_flags, .units = &.{} },

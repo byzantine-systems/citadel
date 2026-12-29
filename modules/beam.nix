@@ -458,6 +458,7 @@
               ../src/lib/abi/worker_status_reader.h
               ../src/lib/abi/identity_writer.c
               ../src/lib/abi/identity_writer.h
+              ../src/lib/entropy
               ../src/lib/journal
               ../src/lib/measure
               abiGeneratorFiles
