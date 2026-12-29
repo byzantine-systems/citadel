@@ -854,6 +854,9 @@ pub fn build(b: *std.Build) void {
         beam_test.root_module.addCSourceFile(.{ .file = b.path("src/pd/test_support/clock_fixture.c"), .flags = first_party_flags });
         beam_test.root_module.addCSourceFile(.{ .file = b.path("src/lib/measure/measure.c"), .flags = first_party_flags });
         beam_test.root_module.addIncludePath(b.path("src/lib/measure"));
+        // Injected entropy providers, in beam_test.elf only.
+        beam_test.root_module.addCSourceFile(.{ .file = b.path("src/pd/test_support/rng_fixture.c"), .flags = first_party_flags });
+        beam_test.root_module.addIncludePath(b.path("src/lib/entropy"));
         // The pool fixture's identity writer and journal come from the glue.
         beam_test.root_module.addIncludePath(b.path("src/lib/abi"));
         beam_test.root_module.addIncludePath(b.path("src/lib/journal"));

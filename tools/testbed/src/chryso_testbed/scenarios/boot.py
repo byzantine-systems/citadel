@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import re
 
 from chryso_testbed import probes, rng
-from chryso_testbed.console import Hit
+from chryso_testbed.console import Hit, ScenarioFailure
 from chryso_testbed.machine import Machine
-from chryso_testbed.scenario import BEAM_FAULTS_EXPECTED, Context, registry
+from chryso_testbed.scenario import (
+    BEAM_FAULTS_EXPECTED,
+    MON_FAULT,
+    Context,
+    registry,
+)
 
 GROUP = "boot"
 MILESTONES = (
@@ -210,3 +216,53 @@ async def rng_smoke(ctx: Context) -> None:
         raise AssertionError(f"unexpected samples: {sorted(first)}")
     if same := [k for k in first if first[k] == second[k]]:
         raise AssertionError(f"identical across boots: {same}")
+
+
+async def run_rng_degraded(ctx: Context, m: Machine) -> None:
+    boot = await rng_boot(ctx, m)
+    # Twice what a degraded key may give, so exactly one reseed falls due. The
+    # healthy key it brings lasts 1 MiB.
+    result = await probes.run(m, f"chryso_rng:drain(key, {2 * rng.RETRY}).", "RNG_DRAIN.KEY")
+    (before,) = (rng.Status.of(f) for f in probes.records(result, "before"))
+    (drained,) = (int(f.get("total")) for f in probes.records(result, "drained"))
+    (after,) = (rng.Status.of(f) for f in probes.records(result, "later"))
+    require_law(m, rng.degraded_boot(boot, before))
+    require_law(m, rng.recovered(before, after, drained))
+
+
+@registry.scenario("rng-degraded-smoke", group=GROUP, timeout=600)
+async def rng_degraded(ctx: Context) -> None:
+    """The first jitter report fails its health tests. The system boots degraded
+    and says so, and the next reseed makes it healthy."""
+    async with ctx.boot("rng-recover-image") as m, asyncio.timeout(450):
+        await run_rng_degraded(ctx, m)
+
+
+@registry.scenario("rng-degraded-negative", group="isolated", timeout=600)
+async def rng_degraded_negative(ctx: Context) -> None:
+    """rng-degraded-smoke on the image whose first report skips the health tests
+    must fail because the boot claims to be healthy."""
+    got = "passed"
+    async with ctx.boot("rng-unchecked-image") as m, asyncio.timeout(450):
+        try:
+            await run_rng_degraded(ctx, m)
+        except ScenarioFailure as failure:
+            got = str(failure).split("\n", 1)[0]
+    ctx.record("rng-degraded-negative", got=got)
+    if re.search(r"boot line is Boot\(quality='healthy'", got) is None:
+        raise ScenarioFailure(f"did not fail as predicted: {got}")
+
+
+@registry.scenario("rng-empty-smoke", group=GROUP, timeout=600)
+async def rng_empty(ctx: Context) -> None:
+    """With no entropy from any source ERTS never starts. Each incarnation asks
+    Root for a restart, and Root gives up when the budget is spent."""
+    beam = ctx.abi.beam
+    async with ctx.boot("rng-empty-image", failures=(MON_FAULT,)) as m, asyncio.timeout(450):
+        await m.console.wait(r"RNG\|quality=unseeded\|source=none\|")
+        await m.console.wait(r"BEAM\|lifecycle\|FATAL\|stage=rng\|status=entropy\|code=40")
+        await m.console.wait(rf"ROOT\|exit\|child={beam}\|cause=exit\|code=40")
+        await m.console.wait(rf"ROOT\|restart\|child={beam}\|count=1")
+        await m.console.wait(rf"ROOT\|giveup\|child={beam}\|")
+        probes.require_absent(m, "Handing off to ERTS core loop", "ERTS ran with no entropy")
+        probes.require_absent(m, "quality=(?:degraded|healthy)", "an empty source seeded the key")

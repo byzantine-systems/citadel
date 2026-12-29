@@ -116,6 +116,9 @@ FIXTURE_MAGIC = {
     "command": b"CMDFIX01",
     "pool": b"POOLFIX1",
     "clock": b"CLOCKFX1",
+    "rng_recover": b"RNGRECOV",
+    "rng_empty": b"RNGEMPTY",
+    "rng_unchecked": b"RNGNOCHK",
     "arena_zero": b"ARENAFX1",
     "arena_dump": b"ARENADMP",
 }
@@ -124,6 +127,7 @@ FIXTURE_SECTION = {
     "command": ".command_fixture_config",
     "pool": ".pool_fixture_config",
     "clock": ".clock_fixture_config",
+    "rng": ".rng_fixture_config",
     "arena": ".arena_fixture_config",
     "orch_boot": ".orchestrator_boot_config",
     "erts_args": ".erts_args_config",
@@ -241,6 +245,8 @@ def fixture_sections(fixtures: dict[str, Any], abi_tool: str | None) -> Sections
     for name in ("spec", "command", "pool", "clock"):
         if fixtures.get(name):
             put(name, FIXTURE_MAGIC[name])
+    if rng := fixtures.get("rng"):
+        put("rng", FIXTURE_MAGIC[f"rng_{rng}"])
     if arena := fixtures.get("arena"):
         put("arena", FIXTURE_MAGIC[f"arena_{arena}"])
     if boot := fixtures.get("orch_boot"):
