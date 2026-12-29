@@ -15,6 +15,15 @@ pub const WorkerDefect = enum {
     crash,
 };
 
+/// A path Nix resolves. Without the flag it is the entry of that name in the dev
+/// shell's $CHRYSO_ZIG_INPUTS (.#zig-inputs), so a bare `zig build` works there.
+fn inputPath(b: *std.Build, name: []const u8, description: []const u8) []const u8 {
+    if (b.option([]const u8, name, description)) |path| return path;
+    const inputs = b.graph.env_map.get("CHRYSO_ZIG_INPUTS") orelse
+        std.debug.panic("set -D{s}, or enter the dev shell", .{name});
+    return b.pathJoin(&.{ inputs, name });
+}
+
 pub const Options = struct {
     board_dir: []const u8,
     board: []const u8,
@@ -42,13 +51,13 @@ pub const Options = struct {
 
     pub fn init(b: *std.Build) Options {
         return .{
-            .board_dir = b.option([]const u8, "board-dir", "Microkit board dir ($MICROKIT_SDK/board/<board>/<config>)") orelse @panic("set -Dboard-dir"),
+            .board_dir = inputPath(b, "board-dir", "Microkit board dir ($MICROKIT_SDK/board/<board>/<config>)"),
             .board = b.option([]const u8, "board", "Microkit board name (selects driver classes)") orelse "qemu_virt_aarch64",
-            .sddf = b.option([]const u8, "sddf", "sDDF source tree") orelse @panic("set -Dsddf"),
-            .libmicrokitco_src = b.option([]const u8, "libmicrokitco-src", "libmicrokitco source tree") orelse @panic("set -Dlibmicrokitco-src"),
-            .lions_libc = b.option([]const u8, "lions-libc", "lions-stack output (lib/libc.a + include/)") orelse @panic("set -Dlions-libc"),
-            .libc_dir = b.option([]const u8, "libc-dir", "dir holding liblionsc.a (LionsOS libc.a, aliased off the special name 'c')") orelse @panic("set -Dlibc-dir"),
-            .lionsos_src = b.option([]const u8, "lionsos-src", "LionsOS source tree (headers)") orelse @panic("set -Dlionsos-src"),
+            .sddf = inputPath(b, "sddf", "sDDF source tree"),
+            .libmicrokitco_src = inputPath(b, "libmicrokitco-src", "libmicrokitco source tree"),
+            .lions_libc = inputPath(b, "lions-libc", "lions-stack output (lib/libc.a + include/)"),
+            .libc_dir = inputPath(b, "libc-dir", "dir holding liblionsc.a (LionsOS libc.a, aliased off the special name 'c')"),
+            .lionsos_src = inputPath(b, "lionsos-src", "LionsOS source tree (headers)"),
             .erts_archive_dir = b.option([]const u8, "erts-archive-dir", "dir holding the merged liberts_all.a (with -Dwith-erts)"),
             .otp_release = b.option([]const u8, "otp-release", "OTP release directory name on the disk, /releases/<name> (with -Dwith-erts)"),
             .with_erts = b.option(bool, "with-erts", "also build beam_test.elf (the static ERTS link)") orelse false,

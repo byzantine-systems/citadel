@@ -431,6 +431,17 @@
           '';
         });
 
+        # The paths build/options.zig requires, one entry per -D flag, for a bare
+        # `zig build` in the dev shell. beam-zig passes each flag itself.
+        zig-inputs = pkgs.linkFarm "chrysopolis-zig-inputs" {
+          board-dir = chryso.boardDir;
+          sddf = "${config.packages.lionsos-src}/dep/sddf";
+          libmicrokitco-src = inputs.libmicrokitco;
+          lions-libc = config.packages.lions-stack;
+          "libc-dir/liblionsc.a" = "${config.packages.lions-stack}/lib/libc.a";
+          lionsos-src = config.packages.lionsos-src;
+        };
+
         # The pinned BearSSL tree itself, for the DRBG host suite.
         bearssl-src = pkgs.runCommand "chrysopolis-bearssl-src" { } ''
           cp -rL ${beamZigDeps}/N-V-* $out

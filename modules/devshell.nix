@@ -134,6 +134,12 @@
           else
             echo "warning: orchestrator-abi did not build; CHRYSO_ABI_GENERATED is unset" >&2
           fi
+          # The paths build.zig needs, so a bare `zig build` works here.
+          if inputs=$(nix build --no-link --print-out-paths "$DEVENV_ROOT#zig-inputs" 2>/dev/null); then
+            export CHRYSO_ZIG_INPUTS="$inputs"
+          else
+            echo "warning: zig-inputs did not build; CHRYSO_ZIG_INPUTS is unset" >&2
+          fi
           echo "========================================================="
           echo " Chrysopolis: BEAM on seL4 Microkit ${chryso.microkitVersion}"
           echo " MICROKIT_SDK=$MICROKIT_SDK"
