@@ -1,0 +1,34 @@
+{
+  "noOutputBeforeSeed": {
+    "from": "if (s.quality == Unseeded) { rng: s, result: NotSeeded, granted: 0 }",
+    "to": "if (s.quality == Unseeded) { rng: s, result: Ok, granted: n }"
+  },
+  "refusalHasNoEffect": {
+    "from": "{ rng: s, result: ReseedDue, granted: 0 }",
+    "to": "{ rng: { ...s, requests: s.requests + 1 }, result: ReseedDue, granted: 0 }"
+  },
+  "qualityJoins": {
+    "from": "quality: join(s.quality, strength(r.source)),",
+    "to": "quality: strength(r.source),"
+  },
+  "rejectedKeepsKey": {
+    "from": "| Short => { ...s, short: s.short + 1 }",
+    "to": "| Short => { ...s, accepted: s.accepted + 1 }"
+  },
+  "attemptWithinInterval": {
+    "from": "else if (s.until < charged(n))",
+    "to": "else if (s.until <= 0)"
+  },
+  "weakRetriesSooner": {
+    "from": "else { ...t, until: RETRY }",
+    "to": "else { ...t, until: INTERVAL }"
+  },
+  "requestsBounded": {
+    "from": "val n = lesser(len, MAX_REQUEST)",
+    "to": "val n = len"
+  },
+  "incarnationStartsFresh": {
+    "from": "rng' = FRESH,\n    last' = Restart,",
+    "to": "rng' = rng,\n    last' = Restart,"
+  }
+}

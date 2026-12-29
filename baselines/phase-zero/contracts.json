@@ -481,6 +481,14 @@
       "each law kills its planted defect in a copy of the spec"
     ]
   },
+  "quint-rng-spec": {
+    "kind": "pure",
+    "protects": [
+      "every module of the RNG spec typechecks and every run test passes",
+      "the seeding, quality, reseed bound and request laws show no counterexample over the sampled walks while every witness is reached",
+      "each law kills its planted defect in a copy of the spec"
+    ]
+  },
   "quint-verify": {
     "kind": "pure",
     "protects": [

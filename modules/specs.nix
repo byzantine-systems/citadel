@@ -1,8 +1,9 @@
 # The Quint spec of Root's restart policy, command fence and slots
-# (specs/root), of the pool request path (specs/pool) and of which workload
-# each slot is for (specs/fleet). quint-spec, quint-pool-spec and
-# quint-fleet-spec are their gates, quint-verify the bounded model check,
-# quint-traces, quint-pool-traces and quint-fleet-traces the ITF corpora the
+# (specs/root), of the pool request path (specs/pool), of which workload
+# each slot is for (specs/fleet) and of the DRBG key's life (specs/rng).
+# quint-spec, quint-pool-spec, quint-fleet-spec and quint-rng-spec are their
+# gates, quint-verify the bounded model check, quint-traces,
+# quint-pool-traces, quint-fleet-traces and quint-rng-traces the ITF corpora the
 # C, Erlang and Python models replay.
 # nixpkgs' quint bundles Apalache and the Rust evaluator, so nothing is fetched.
 {
@@ -109,12 +110,40 @@
           jq -S 'del(."#meta".timestamp, ."#meta".description)' "$f" > ${dir}/itf/$(basename "$f")
         done
       '';
+      rng = pkgs.lib.fileset.toSource {
+        root = ../specs/rng;
+        fileset = pkgs.lib.fileset.unions [
+          (pkgs.lib.fileset.fileFilter (file: file.hasExt "qnt") ../specs/rng)
+          ../specs/rng/plants.json
+        ];
+      };
+      inRng = ''
+        export HOME=$TMPDIR
+        cp -r ${rng} rng
+        chmod -R u+w rng
+        cd rng
+      '';
+      rngTraces = dir: ''
+        mkdir -p ${dir}/raw ${dir}/itf
+        quint run rng.qnt --main rng --mbt --seed 0x5eed \
+          --max-samples 64 --n-traces 64 --max-steps 60 \
+          --out-itf "${dir}/raw/trace_{seq}.itf.json" > ${dir}/run.log
+        quint test rng_test.qnt --main rng_test --seed 0x5eed --max-samples 1 \
+          --out-itf "${dir}/raw/test_{test}.itf.json" > ${dir}/test.log
+        for f in ${dir}/raw/*.itf.json; do
+          jq -S 'del(."#meta".timestamp, ."#meta".description)
+                 | .vars |= map(sub("^.*::"; ""))
+                 | .states |= map(with_entries(.key |= sub("^rng(_test::rng)?::"; "")))' \
+            "$f" > ${dir}/itf/$(basename "$f")
+        done
+      '';
       # The converters with the ITF reader they share.
       converters = pkgs.lib.fileset.toSource {
         root = ../nix;
         fileset = pkgs.lib.fileset.unions [
           ../nix/itf.py
           ../nix/itf-to-root-lines.py
+          ../nix/itf-to-rng-lines.py
         ];
       };
       # Converted twice so a conversion that depends on anything but its input
@@ -154,11 +183,14 @@
             printf 'quint-traces 1\ncount %s\n' "$count" > $out/manifest.txt
           '';
 
-      # The corpus as the lines tests/host's replay reads, since the host
+      # The corpora as the lines tests/host's replays read, since the host
       # suites have no JSON reader.
       packages.quint-root-lines =
         toLines "quint-root-lines" "itf-to-root-lines.py"
           config.packages.quint-traces;
+      packages.quint-rng-lines =
+        toLines "quint-rng-lines" "itf-to-rng-lines.py"
+          config.packages.quint-rng-traces;
 
       checks.quint-spec =
         pkgs.runCommand "chrysopolis-quint-spec"
@@ -236,6 +268,39 @@
             ${inFleet}
             python3 ${../nix/check-quint-spec.py} ${pkgs.lib.getExe pkgs.quint} . \
               fleet.qnt fleet.qnt fleet fleet_test.qnt 10000 100 7
+            touch $out
+          '';
+
+      # The life of beam_server's DRBG key (specs/rng), for suite_rng_quint.
+      packages.quint-rng-traces =
+        pkgs.runCommand "chrysopolis-quint-rng-traces"
+          {
+            nativeBuildInputs = [
+              pkgs.quint
+              pkgs.jq
+            ];
+          }
+          ''
+            ${inRng}
+            ${rngTraces "$TMPDIR/first"}
+            ${rngTraces "$TMPDIR/second"}
+            diff -r $TMPDIR/first/itf $TMPDIR/second/itf
+            count=$(ls $TMPDIR/first/itf | wc -l)
+            [ "$count" -eq $((64 + $(grep -c '^  run [a-zA-Z]*Test' rng_test.qnt))) ]
+            mkdir -p $out
+            cp $TMPDIR/first/itf/*.itf.json $out/
+            printf 'quint-rng-traces 1\ncount %s\n' "$count" > $out/manifest.txt
+          '';
+
+      checks.quint-rng-spec =
+        pkgs.runCommand "chrysopolis-quint-rng-spec"
+          {
+            nativeBuildInputs = [ pkgs.python3 ];
+          }
+          ''
+            ${inRng}
+            python3 ${../nix/check-quint-spec.py} ${pkgs.lib.getExe pkgs.quint} . \
+              rng.qnt rng.qnt rng rng_test.qnt 10000 60 7
             touch $out
           '';
 
