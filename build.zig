@@ -262,7 +262,7 @@ fn addLwipIncludes(
 ) void {
     // sDDF headers WITHOUT include/sddf/util/custom_libc: the lwIP stack + tcp.c
     // link against musl (lions_libc), so the standard headers must resolve to
-    // musl's (custom_libc's stdlib.h lacks rand, which lwIP's LWIP_RAND needs).
+    // musl's.
     mod.addIncludePath(target_cfg.sddfPath(b, sddf, "include"));
     mod.addIncludePath(target_cfg.sddfPath(b, sddf, "include/microkit")); // os/sddf.h
     mod.addIncludePath(libmicrokit_include); // microkit.h
