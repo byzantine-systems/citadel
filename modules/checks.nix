@@ -75,6 +75,9 @@
             CHRYSO_ROOT_TRACES = "${config.packages.root-traces}";
             CHRYSO_JOURNAL_TRACES = "${config.packages.journal-traces}";
             CHRYSO_LIVENESS_TRACES = "${config.packages.liveness-traces}";
+            CHRYSO_QUINT_TRACES = "${config.packages.quint-traces}";
+            CHRYSO_QUINT_POOL_TRACES = "${config.packages.quint-pool-traces}";
+            CHRYSO_QUINT_FLEET_TRACES = "${config.packages.quint-fleet-traces}";
           };
           buildPhase = ''
             runHook preBuild

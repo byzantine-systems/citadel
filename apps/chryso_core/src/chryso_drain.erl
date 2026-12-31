@@ -32,7 +32,7 @@ Laws (`prop_drain`), each with the planted defect that breaks it:
   compared)
 """.
 
--export([new/3, ack/2, completion/4, ledger/2, gate/1, view/1, seq/1, id/1, generation/1]).
+-export([new/3, ack/2, completion/4, ledger/2, gate/1, view/1, generation/1]).
 -export_type([drain/0, fact/0]).
 
 -doc "One fact's knowledge.".
@@ -96,14 +96,6 @@ gate(D) ->
 -doc "The facts, for laws and status.".
 -spec view(drain()) -> #{fence := fact(), drained := fact(), ledger := fact()}.
 view(D) -> maps:with([fence, drained, ledger], D).
-
--doc "The DRAIN entry's journal sequence.".
--spec seq(drain()) -> pos_integer().
-seq(#{seq := S}) -> S.
-
--doc "The DRAIN entry's request id.".
--spec id(drain()) -> pos_integer().
-id(#{id := I}) -> I.
 
 -doc "The generation the drain was published at.".
 -spec generation(drain()) -> pos_integer().

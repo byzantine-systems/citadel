@@ -25,10 +25,15 @@ the core resolves by probing. Routes come from a reader process
 (`spawn_monitor`), one at a time, so a slow readiness source never stalls
 dispatch.
 
-**Clock.** The core counts milliseconds from an epoch taken at `init`
-(monotonic time has an arbitrary origin and may be negative), shared with
-callers through `persistent_term`, so a deadline is computed by the caller
-before its message is sent and the time it waits in the mailbox counts. A caller that stops waiting (`{error, timeout}`) leaves its request
+**One handle.** `handle/0` is one `persistent_term` per incarnation: its
+counters, epoch and bound. A submit carries its counters, so one that spans
+a restart answers `{error, down}` and gives its place back where it took it
+(`prop_dispatch_handle`).
+
+**Clock.** The core counts milliseconds from the handle's epoch (monotonic
+time has an arbitrary origin and may be negative), so a deadline is computed
+by the caller before its message is sent and the time it waits in the
+mailbox counts. A caller that stops waiting (`{error, timeout}`) leaves its request
 to the dispatcher, which still settles it and gives its place back; a late
 reply to a dead caller is dropped by the runtime.
 
@@ -54,9 +59,9 @@ counts the event keeps bounded labels. A handler runs in this process, so
 """.
 -behaviour(gen_server).
 
--export([start_link/1, submit/3, stats/0, decisions/0, replay/0, deployed_routes/1]).
+-export([start_link/1, handle/0, submit/3, submit/4, stats/0, decisions/0, replay/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
--export_type([config/0]).
+-export_type([config/0, handle/0, stats/0]).
 
 -define(NAME, ?MODULE).
 %% A caller waits this long past its deadline for the dispatcher's answer.
@@ -84,10 +89,17 @@ how often completions and routes are read, and where routes come from.
     log_limit => pos_integer()
 }.
 
+-doc "One incarnation's caller side (its counters, epoch and bound), or none yet.".
+-opaque handle() :: none | {atomics:atomics_ref(), integer(), pos_integer()}.
+
 -type data() :: #{
     core := chryso_dispatch_core:model(),
     counters := atomics:atomics_ref(),
-    next_id := pos_integer(),
+    epoch := integer(),
+    %% Each routed journal's head as a hint read it, and the hints still out.
+    heads := #{{non_neg_integer(), pos_integer()} => non_neg_integer()},
+    syncing := #{{non_neg_integer(), pos_integer()} => []},
+    routed := [chryso_route:route()],
     callers := #{pos_integer() => gen_server:from()},
     requests := gen_server:request_id_collection(),
     timers := #{pos_integer() => reference()},
@@ -112,6 +124,11 @@ how often completions and routes are read, and where routes come from.
 start_link(Config) ->
     gen_server:start_link({local, ?NAME}, ?MODULE, Config, []).
 
+-doc "The newest incarnation's handle. Before any started, one that answers `{error, down}`.".
+-spec handle() -> handle().
+handle() ->
+    persistent_term:get({?MODULE, handle}, none).
+
 -doc """
 Ask a worker of `Class` to run `Request` within `DeadlineMs`: the answer
 (`chryso_dispatch_core:answer()`), `{busy, pending}` when the bound is
@@ -119,7 +136,13 @@ reached, or `{error, timeout | down}` when no answer came.
 """.
 -spec submit(chryso_route:class(), chryso_dispatch_core:request(), pos_integer()) ->
     chryso_dispatch_core:answer() | {busy, pending} | {error, timeout | down}.
-submit(Class, #{workload := W, payload := P} = Request, DeadlineMs) when
+submit(Class, Request, DeadlineMs) ->
+    submit(handle(), Class, Request, DeadlineMs).
+
+-doc "`submit/3` against a handle already read: `{error, down}` when it is another incarnation's.".
+-spec submit(handle(), chryso_route:class(), chryso_dispatch_core:request(), pos_integer()) ->
+    chryso_dispatch_core:answer() | {busy, pending} | {error, timeout | down}.
+submit(Handle, Class, #{workload := W, payload := P} = Request, DeadlineMs) when
     is_integer(Class),
     Class >= 0,
     is_integer(W),
@@ -128,24 +151,23 @@ submit(Class, #{workload := W, payload := P} = Request, DeadlineMs) when
     is_integer(DeadlineMs),
     DeadlineMs > 0
 ->
-    case persistent_term:get({?MODULE, counters}, none) of
+    case Handle of
         none ->
             {error, down};
-        Counters ->
+        {Counters, Epoch, Max} ->
             atomics:add(Counters, ?OFFERED, 1),
-            Max = persistent_term:get({?MODULE, max_pending}),
             case atomics:add_get(Counters, ?PENDING, 1) of
                 N when N > Max ->
                     atomics:sub(Counters, ?PENDING, 1),
                     atomics:add(Counters, ?REFUSED, 1),
                     {busy, pending};
                 _ ->
-                    call(Counters, Class, Request, DeadlineMs)
+                    call(Counters, Epoch, Class, Request, DeadlineMs)
             end
     end.
 
-call(Counters, Class, Request, DeadlineMs) ->
-    Deadline = clock() + DeadlineMs,
+call(Counters, Epoch, Class, Request, DeadlineMs) ->
+    Deadline = clock(Epoch) + DeadlineMs,
     case whereis(?NAME) of
         undefined ->
             %% Not registered: nothing is sent, so the place goes back.
@@ -153,7 +175,7 @@ call(Counters, Class, Request, DeadlineMs) ->
             atomics:add(Counters, ?DOWN, 1),
             {error, down};
         Pid ->
-            ReqId = gen_server:send_request(Pid, {submit, Class, Request, Deadline}),
+            ReqId = gen_server:send_request(Pid, {submit, Counters, Class, Request, Deadline}),
             case gen_server:receive_response(ReqId, DeadlineMs + ?GRACE_MS) of
                 {reply, Answer} -> Answer;
                 timeout -> {error, timeout};
@@ -164,8 +186,21 @@ call(Counters, Class, Request, DeadlineMs) ->
             end
     end.
 
--doc "The caller-side counters and the core's tallies.".
--spec stats() -> map().
+-doc "The core's stats and the caller-side counters.".
+-type stats() :: #{
+    core := chryso_admit:tallies(),
+    per_slot := #{non_neg_integer() => non_neg_integer()},
+    in_flight := #{non_neg_integer() => non_neg_integer()},
+    answers := #{atom() => non_neg_integer()},
+    oldest_pending_ms := none | integer(),
+    offered := non_neg_integer(),
+    pending := non_neg_integer(),
+    pending_refused := non_neg_integer(),
+    down := non_neg_integer()
+}.
+
+-doc "The core's stats and the caller-side counters, read together.".
+-spec stats() -> stats().
 stats() ->
     gen_server:call(?NAME, stats, 5000).
 
@@ -179,46 +214,26 @@ decisions() ->
 replay() ->
     gen_server:call(?NAME, replay, 5000).
 
--doc """
-The routes `chryso_slots` reports: every slot whose `ready` condition is
-true, at the generation it was observed at, with its class from `Classes`
-(the pool layout's class per slot, slot 0 first).
-""".
--spec deployed_routes([chryso_route:class()]) -> [chryso_route:route()].
-deployed_routes(Classes) ->
-    lists:append([
-        case chryso_slots:describe(K) of
-            #{conditions := #{K := Conds}} ->
-                case chryso_cond:get(ready, Conds) of
-                    #{status := true, observed_generation := G} when is_integer(G), G > 0 ->
-                        [#{slot => K, class => Class, generation => G}];
-                    _ ->
-                        []
-                end;
-            _ ->
-                []
-        end
-     || {K, Class} <- lists:enumerate(0, Classes)
-    ]).
-
 %% --- gen_server ---------------------------------------------------------------
 
 -doc false.
 -spec init(config()) -> {ok, data()}.
 init(#{max_pending := Max, drain_ms := Drain, routes_ms := RoutesMs, routes := Source} = Config) ->
     Counters = atomics:new(4, [{signed, false}]),
-    persistent_term:put({?MODULE, epoch}, erlang:monotonic_time(millisecond)),
-    persistent_term:put({?MODULE, max_pending}, Max),
-    persistent_term:put({?MODULE, counters}, Counters),
+    Epoch = erlang:monotonic_time(millisecond),
+    persistent_term:put({?MODULE, handle}, {Counters, Epoch, Max}),
     Core = chryso_dispatch_core:new(
-        maps:with([slot_max, keep, burst, window], Config), clock()
+        maps:with([slot_max, keep, burst, window], Config), clock(Epoch)
     ),
     self() ! drain,
     self() ! read_routes,
     {ok, #{
         core => Core,
         counters => Counters,
-        next_id => 1,
+        epoch => Epoch,
+        heads => #{},
+        syncing => #{},
+        routed => [],
         callers => #{},
         requests => gen_server:reqids_new(),
         timers => #{},
@@ -239,12 +254,19 @@ init(#{max_pending := Max, drain_ms := Drain, routes_ms := RoutesMs, routes := S
 -doc false.
 -spec handle_call(term(), gen_server:from(), data()) ->
     {reply, term(), data()} | {noreply, data()}.
-handle_call({submit, Class, Request, Deadline}, From, #{next_id := Id, callers := C} = D) ->
-    #{submitted := Sub} = D,
-    D1 = D#{
-        next_id := Id + 1, callers := C#{Id => From}, submitted := Sub#{Id => {Class, clock()}}
-    },
-    {noreply, feed({submit, Id, Class, Request, Deadline, clock()}, D1)};
+handle_call({submit, Counters, Class, Request, Deadline}, From, #{counters := Counters} = D) ->
+    #{callers := C, submitted := Sub} = D,
+    %% Never issued before on this node, so no earlier incarnation's entry in
+    %% a journal carries it.
+    Id = erlang:unique_integer([monotonic, positive]),
+    Now = clock(D),
+    D1 = D#{callers := C#{Id => From}, submitted := Sub#{Id => {Class, Now}}},
+    {noreply, feed({submit, Id, Class, Request, Deadline, Now}, D1)};
+handle_call({submit, Theirs, _Class, _Request, _Deadline}, _From, D) ->
+    %% Another incarnation's place and clock: given back where it was taken.
+    atomics:sub(Theirs, ?PENDING, 1),
+    atomics:add(Theirs, ?DOWN, 1),
+    {reply, {error, down}, D};
 handle_call({Kind, K, G}, _From, D) when
     (Kind =:= drain orelse Kind =:= abandon), is_integer(K), K >= 0, is_integer(G), G > 0
 ->
@@ -260,7 +282,7 @@ handle_call({settle, K, G}, From, #{settles := Settles} = D) when
     %% so a settle that never completes holds nothing for long.
     {noreply, feed({settle, K, G}, D#{settles := Settles#{K => {G, From}}})};
 handle_call(stats, _From, #{counters := Counters, core := Core} = D) ->
-    Stats = (chryso_dispatch_core:stats(Core, clock()))#{
+    Stats = (chryso_dispatch_core:stats(Core, clock(D)))#{
         offered => atomics:get(Counters, ?OFFERED),
         pending => atomics:get(Counters, ?PENDING),
         pending_refused => atomics:get(Counters, ?REFUSED),
@@ -285,7 +307,7 @@ handle_cast(_Msg, D) ->
 -spec handle_info(term(), data()) -> {noreply, data()}.
 handle_info(drain, #{drain_ms := Ms} = D) ->
     erlang:send_after(Ms, self(), drain),
-    D1 = feed({tick, clock()}, D),
+    D1 = feed({tick, clock(D)}, D),
     {noreply, read_completions(D1)};
 handle_info(read_routes, #{routes_ms := Ms, router := none, routes := Source} = D) ->
     erlang:send_after(Ms, self(), read_routes),
@@ -298,13 +320,13 @@ handle_info(read_routes, #{routes_ms := Ms} = D) ->
     {noreply, D};
 handle_info({routes, Pid, Routes}, #{router := {Pid, Mon}} = D) ->
     demonitor(Mon, [flush]),
-    {noreply, feed({routes, Routes}, D#{router := none})};
+    {noreply, route(Routes, D#{router := none})};
 handle_info({'DOWN', Mon, process, Pid, _}, #{router := {Pid, Mon}} = D) ->
     %% The reader died without an answer: try again on the next tick.
     {noreply, D#{router := none}};
 handle_info({timeout, Ref, {deadline, Id}}, #{timers := T} = D) ->
     case T of
-        #{Id := Ref} -> {noreply, feed({deadline, Id, clock()}, D#{timers := maps:remove(Id, T)})};
+        #{Id := Ref} -> {noreply, feed({deadline, Id, clock(D)}, D#{timers := maps:remove(Id, T)})};
         #{} -> {noreply, D}
     end;
 handle_info(Msg, #{requests := Rs} = D) ->
@@ -330,6 +352,18 @@ answered({published, K, G, Id}, Response, D) ->
     feed({published, K, G, Id, port_answer(Response)}, D);
 answered({probed, K, G}, Response, D) ->
     feed({probed, K, G, port_answer(Response)}, D);
+answered({head, K, G}, Response, #{heads := Heads, syncing := Syncing, routed := Routes} = D) ->
+    D1 = D#{syncing := maps:remove({K, G}, Syncing)},
+    case port_answer(Response) of
+        {Result, Head} when Result =:= ok orelse Result =:= idle, is_integer(Head) ->
+            route(Routes, D1#{heads := Heads#{{K, G} => Head}});
+        {refused, _} ->
+            %% No journal at G to publish to: nothing a head could change.
+            route(Routes, D1#{heads := Heads#{{K, G} => 0}});
+        _ ->
+            %% Lost: the next routes read asks again.
+            D1
+    end;
 answered({acked, K, G}, Response, D) ->
     feed({acked, K, G, port_answer(Response)}, D);
 answered({settle_read, K, G}, {reply, Windows}, D) when is_map(Windows) ->
@@ -340,6 +374,27 @@ answered({drained, _K, _G}, _Response, D) ->
     %% The fleet admitted or refused the notice; a lost one leaves the slot
     %% draining until its deadline fences it, which is the failure path.
     D.
+
+%% A route reaches the core with its journal's head, which a hint reads
+%% first: an earlier dispatcher may have published there.
+route(Routes, #{heads := Heads0} = D0) ->
+    Keys = [{K, G} || #{slot := K, generation := G} <- Routes],
+    D = lists:foldl(fun sync/2, D0#{heads := maps:with(Keys, Heads0), routed := Routes}, Keys),
+    #{heads := Heads} = D,
+    feed(
+        {routes, [
+            R#{head => map_get({K, G}, Heads)}
+         || #{slot := K, generation := G} = R <- Routes, is_map_key({K, G}, Heads)
+        ]},
+        D
+    ).
+
+sync(Key, #{heads := Heads, syncing := Syncing} = D) when
+    is_map_key(Key, Heads); is_map_key(Key, Syncing)
+->
+    D;
+sync({K, G} = Key, #{syncing := Syncing} = D) ->
+    send(chryso_pool_port:hint_request(K, G), {head, K, G}, D#{syncing := Syncing#{Key => []}}).
 
 %% A port that died answers every command as lost.
 port_answer({reply, Answer}) -> Answer;
@@ -376,8 +431,8 @@ perform({hint, K, G}, D) ->
 perform({ack, K, G, Seq}, D) ->
     send(chryso_pool_port:ack_request(K, G, Seq), {acked, K, G}, D);
 perform({drained, K, G}, D) ->
-    %% The drain's gate opened: tell the slot lifecycle, without waiting.
-    send({chryso_pool_fleet, {intent, {drain_complete, K, G}}}, {drained, K, G}, D);
+    %% The drain's gate opened: tell the slot's lifecycle, without waiting.
+    send({chryso_slots:life(K), {intent, {drain_complete, G}}}, {drained, K, G}, D);
 perform({settle_read, K, G}, D) ->
     send(chryso_pool_port:completions_request(), {settle_read, K, G}, D);
 perform({settled, K, G}, #{settles := Settles} = D) ->
@@ -388,8 +443,7 @@ perform({settled, K, G}, #{settles := Settles} = D) ->
         #{} ->
             D
     end;
-perform({deadline, Id, At}, #{timers := T} = D) ->
-    Epoch = persistent_term:get({?MODULE, epoch}),
+perform({deadline, Id, At}, #{timers := T, epoch := Epoch} = D) ->
     Ref = erlang:start_timer(At + Epoch, self(), {deadline, Id}, [{abs, true}]),
     D#{timers := T#{Id => Ref}}.
 
@@ -400,7 +454,7 @@ replied(Id, Answer, #{submitted := Sub} = D) ->
         {{Class, At}, Sub1} ->
             telemetry:execute(
                 [chryso, dispatch, reply],
-                #{latency_ms => max(clock() - At, 0)},
+                #{latency_ms => max(clock(D) - At, 0)},
                 #{answer => answer_kind(Answer), class => Class}
             ),
             D#{submitted := Sub1};
@@ -429,6 +483,8 @@ first_difference([], [], _N) -> ok;
 first_difference([E | Es], [E | Rs], N) -> first_difference(Es, Rs, N + 1);
 first_difference(_, _, N) -> {diverged, N}.
 
-%% Milliseconds since the dispatcher's epoch, never negative.
-clock() ->
-    max(0, erlang:monotonic_time(millisecond) - persistent_term:get({?MODULE, epoch})).
+%% Milliseconds since an incarnation's epoch, never negative.
+clock(#{epoch := Epoch}) ->
+    clock(Epoch);
+clock(Epoch) when is_integer(Epoch) ->
+    max(0, erlang:monotonic_time(millisecond) - Epoch).

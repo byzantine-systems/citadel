@@ -22,8 +22,8 @@ Laws, observed through the reply and the restart action:
 - **reclaim names the quarantine**: `reclaim_slot` acts only on a quarantined
   slot and only at the slot's own generation; `start_slot` of a quarantined
   slot is refused.
-- **tallies add up**: every framed call adds exactly one to `accepted`,
-  `rate_limited` or `rejected`.
+- **tallies add up**: every call, a frame rejection included, adds exactly
+  one to `accepted`, `rate_limited` or `rejected`.
 
 Non-law: an *unfenced* restart is not idempotent. HELLO and SYNC are
 idempotent only as reads.

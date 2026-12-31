@@ -442,9 +442,9 @@ root_rows(Bytes) ->
 
 -spec row(unknown | tuple(), non_neg_integer()) -> chryso_slot_observe:root_row().
 row(Rows, Child) when is_tuple(Rows), Child < tuple_size(Rows) ->
-    #{state := Wire, slot_generation := G} = element(Child + 1, Rows),
+    #{state := Wire, slot_generation := G, lifetime_count := L} = element(Child + 1, Rows),
     case chryso_abi_codec:root_child_wire_state_to_atom(Wire) of
-        {ok, State} -> #{state => State, slot_generation => G};
+        {ok, State} -> #{state => State, slot_generation => G, lifetime => L};
         error -> unknown
     end;
 row(_Rows, _Child) ->

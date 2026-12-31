@@ -17,6 +17,7 @@ valid pages.
 | the slot stride off by one page | prop_slots_are_independent |
 | the window's slot check dropped | prop_foreign_is_invalid |
 | Root's row taken one child early | prop_root_rows_follow_the_base |
+| Root's row without its lifetime count (W70) | prop_root_rows_follow_the_base |
 | a report field carrying a tuple | prop_report_is_a_frame_record |
 | a want at generation 0 accepted | prop_wants_accept_exactly_the_well_formed |
 | a slot wanted twice accepted | prop_wants_accept_exactly_the_well_formed |
@@ -258,7 +259,7 @@ prop_root_rows_follow_the_base() ->
             Valid =
                 not lists:any(
                     fun
-                        ({unset, G}) -> G =/= 0;
+                        ({unset, G, _L}) -> G =/= 0;
                         (_) -> false
                     end,
                     maps:values(Rows)
@@ -270,8 +271,10 @@ prop_root_rows_follow_the_base() ->
                     true ->
                         [
                             case maps:get(K, Rows, none) of
-                                none -> #{state => unset, slot_generation => 0};
-                                {State, G} -> #{state => State, slot_generation => G}
+                                none ->
+                                    #{state => unset, slot_generation => 0, lifetime => 0};
+                                {State, G, L} ->
+                                    #{state => State, slot_generation => G, lifetime => L}
                             end
                          || K <- lists:seq(0, length(Got) - 1)
                         ]
@@ -431,10 +434,11 @@ root_bytes(#{child_base := Base}, Rows) ->
         case maps:get(C - Base, Rows, none) of
             none ->
                 R;
-            {State, G} ->
+            {State, G, L} ->
                 R#{
                     state := chryso_abi_codec:root_child_wire_state_value(State),
-                    slot_generation := G
+                    slot_generation := G,
+                    lifetime_count := L
                 }
         end
      || {C, R} <- lists:enumerate(0, Children)
@@ -636,12 +640,17 @@ pages(#{classes := Classes}) ->
         maps:from_list(lists:enumerate(0, Ps))
     ).
 
-%% Root rows for some slots, every wire state, generations from a menu.
+%% Root rows for some slots, every wire state, generations from a menu. An
+%% unset row counts nothing.
 rows(#{classes := Classes}) ->
     ?LET(
         Picks,
         [
-            frequency([{1, none}, {3, {elements([unset, live, stopped, gone, quarantined]), u64()}}])
+            frequency([
+                {1, none},
+                {1, {unset, u64(), 0}},
+                {4, {elements([live, stopped, gone, quarantined]), u64(), integer(0, ?U32)}}
+            ])
          || _ <- Classes
         ],
         maps:from_list([{K, P} || {K, P} <- lists:enumerate(0, Picks), P =/= none])

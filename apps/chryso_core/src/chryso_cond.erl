@@ -42,6 +42,8 @@ Laws (`prop_cond`), each killed by the planted defect beside it on a copy:
   every set)
 - `healthy` is true exactly when every type named is `true` at the
   generation asked (`unknown` counted healthy, the generation not compared)
+- `healthy` of no type is false, the one exception to `chryso_truth:all/1`
+  (the empty list judged by the fold)
 - every set follows a row of the table, which is deterministic and fully
   reached
 """.
@@ -50,7 +52,7 @@ Laws (`prop_cond`), each killed by the planted defect beside it on a copy:
 -export_type([conds/0, status/0, condition/0, outcome/0]).
 
 -doc "A condition's status.".
--type status() :: true | false | unknown.
+-type status() :: chryso_truth:truth().
 
 -doc "One published condition.".
 -type condition() :: #{
@@ -125,15 +127,16 @@ Whether every type in `Types` is `true` and was observed at generation
 healthy([], _Gen, _Conds) ->
     false;
 healthy(Types, Gen, Conds) ->
-    lists:all(
-        fun(T) ->
-            case Conds of
-                #{T := #{status := true, observed_generation := Gen}} -> true;
-                #{} -> false
-            end
-        end,
-        Types
-    ).
+    chryso_truth:certain(chryso_truth:all([at(T, Gen, Conds) || T <- Types])).
+
+%% A type's status as observed at `Gen`, unknown when absent or observed at
+%% another generation.
+-spec at(atom(), non_neg_integer(), conds()) -> status().
+at(Type, Gen, Conds) ->
+    case Conds of
+        #{Type := #{status := S, observed_generation := Gen}} -> S;
+        #{} -> unknown
+    end.
 
 -doc "Every published condition, by type.".
 -spec list(Conds :: conds()) -> [{atom(), condition()}].

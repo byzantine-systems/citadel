@@ -41,23 +41,27 @@ an atom.
 
 -define(OUTCOMES, [answered, moved, silent, nothing, refused, lost]).
 
+%% The corpus is fixed, so one case covers it and a larger -n repeats it.
 prop_window_agrees_with_c() ->
-    ?FORALL(
-        Dir,
-        exactly(corpus_dir()),
-        begin
-            Files = corpus(Dir),
-            Results = [{filename:basename(F), replay(F)} || F <- Files],
-            Diverged = [{Name, E} || {Name, {error, E}} <- Results],
-            Seen = lists:usort(lists:append([Os || {_, {ok, Os}} <- Results])),
-            Missing = ?OUTCOMES -- Seen,
-            ?WHENFAIL(
-                ?LOG_ERROR("~b of ~b traces diverged:~n~p~noutcomes never seen: ~p", [
-                    length(Diverged), length(Files), Diverged, Missing
-                ]),
-                Files =/= [] andalso Diverged =:= [] andalso Missing =:= []
-            )
-        end
+    proper:numtests(
+        1,
+        ?FORALL(
+            Dir,
+            exactly(corpus_dir()),
+            begin
+                Files = corpus(Dir),
+                Results = [{filename:basename(F), replay(F)} || F <- Files],
+                Diverged = [{Name, E} || {Name, {error, E}} <- Results],
+                Seen = lists:usort(lists:append([Os || {_, {ok, Os}} <- Results])),
+                Missing = ?OUTCOMES -- Seen,
+                ?WHENFAIL(
+                    ?LOG_ERROR("~b of ~b traces diverged:~n~p~noutcomes never seen: ~p", [
+                        length(Diverged), length(Files), Diverged, Missing
+                    ]),
+                    Files =/= [] andalso Diverged =:= [] andalso Missing =:= []
+                )
+            end
+        )
     ).
 
 corpus_dir() ->

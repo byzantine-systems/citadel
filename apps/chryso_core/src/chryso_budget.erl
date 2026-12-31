@@ -27,7 +27,7 @@ The formula follows Karpenter's disruption budgets
 (https://karpenter.sh/docs/concepts/disruption/#nodepool-disruption-budgets).
 """.
 
--export([new/1, to_list/1, cap/3, allowed/5]).
+-export([new/1, cap/3, allowed/5]).
 -export_type([budgets/0, budget/0, limit/0, window/0, cap/0]).
 
 -define(U64, 16#FFFFFFFFFFFFFFFF).
@@ -56,11 +56,6 @@ new(Budgets) when is_list(Budgets) ->
     end;
 new(Other) ->
     {error, {bad_budget, Other}}.
-
--doc "The budgets, in the order given.".
--spec to_list(Budgets :: budgets()) -> [budget()].
-to_list(Budgets) ->
-    Budgets.
 
 -spec valid(term()) -> boolean().
 valid(#{limit := L, window := W} = B) when map_size(B) =:= 2 ->

@@ -1,8 +1,9 @@
 /*
- * Root's fallback laws as properties. The pure units are composed the
- * way main.c composes them: refresh the spec, plan, commit, publish. That
- * composition is restated here, so these properties cover the units and
- * their contract; main.c's own wiring is covered by orch-fallback-smoke.
+ * Root's fallback laws as properties. The pure units are composed the way
+ * main.c composes them, refreshing the spec, planning, committing and
+ * publishing. That composition lives in root_sut.c, shared with the Quint
+ * spec's replay (suite_root_quint.c), so these properties and that replay
+ * cover the same code. main.c's own wiring is covered by orch-fallback-smoke.
  *
  *   spec model   after every refresh, the retained policy equals an
  *                independent bank model (empty, invalid or sealed; the active
@@ -45,6 +46,7 @@
 #include "prop.h"
 #include "restart_plan.h"
 #include "root_policy.h"
+#include "root_sut.h"
 #include "spec.h"
 #include "spec_writer.h"
 #include "status.h"
@@ -127,23 +129,16 @@ static uint32_t budget_for(uint32_t value, unsigned int child) {
 
 /* --- the composition under test --------------------------------------- */
 
-static chryso_spec_page spec_page;
-static chryso_spec_page spec_scratch;
-static chryso_root_status_page status_page;
+/* root_sut.c, shared with the Quint spec's replay. This suite adds its laws,
+ * coverage and trace lines through the hooks. */
+typedef root_sut sut;
 
-typedef struct {
-  bool mapped;
-  root_child_record records[chryso_child_count];
-  root_spec_state spec;
-  root_command_state cmd;
-  root_status_state status;
-  uint64_t generation;
-  uint64_t now;
-  uint64_t calls;
-  bool have_last;
-  uint16_t last_opcode;
-  uint64_t last_args[root_command_words];
-} sut;
+/* The last framed command, which a verbatim-repeat event resends. */
+static struct {
+  bool have;
+  uint16_t opcode;
+  uint64_t args[root_command_words];
+} last_cmd;
 
 /* What one event did, as the reference needs it. */
 typedef struct {
@@ -182,20 +177,6 @@ static bool same_policy(const root_spec_policy *a, const root_spec_policy *b) {
     }
   }
   return true;
-}
-
-static void sut_init(sut *s, bool mapped) {
-  *s = (sut){.mapped = mapped, .now = 1000};
-  memset(&spec_page, 0, sizeof(spec_page));
-  memset(&status_page, 0, sizeof(status_page));
-  root_spec_init(&s->spec);
-  root_command_init(&s->cmd, tokens, refill_ticks, s->now, true);
-  uint32_t budget[chryso_child_count] = {};
-  for (unsigned int c = 0; c < chryso_child_count; c++) {
-    budget[c] = compiled_of(c);
-  }
-  root_status_init(&s->status, mapped ? &status_page : nullptr, present, 0,
-                   s->now, 62500000, budget);
 }
 
 /* --- differential traces ----------------------------------------------- */
@@ -280,24 +261,24 @@ static void trace_spec(const sut *s) {
   if (trace_out == nullptr) {
     return;
   }
-  const uint8_t *bytes = (const uint8_t *)&spec_page;
+  const chryso_spec_page *page = &s->spec_page;
+  const uint8_t *bytes = (const uint8_t *)page;
   bool zero = true;
   for (size_t i = 0; i < sizeof(chryso_spec_header); i++) {
     zero &= bytes[i] == 0;
   }
-  if (!s->mapped || zero) {
+  if (!s->image.mapped || zero) {
     fputs("spec absent\n", trace_out);
     return;
   }
-  if (chryso_check_spec_header(bytes, sizeof(spec_page)) !=
-      chryso_abi_reject_ok) {
+  if (chryso_check_spec_header(bytes, sizeof(*page)) != chryso_abi_reject_ok) {
     fputs("spec header\n", trace_out);
     return;
   }
-  const uint32_t active = atomic_load(&spec_page.header.active_bank);
+  const uint32_t active = atomic_load(&page->header.active_bank);
   fprintf(trace_out, "spec bank%u", active);
-  trace_bank(&spec_page, active);
-  trace_bank(&spec_page, 1 - active);
+  trace_bank(page, active);
+  trace_bank(page, 1 - active);
   fputc('\n', trace_out);
 }
 
@@ -325,118 +306,80 @@ static bool record_laws(const root_child_record *before,
 
 static bool law_failed;
 
-/* main.c's root_restart_child plus the publish at the end of its callback. */
-static root_restart_action sut_decide(sut *s, unsigned int child) {
-  const root_spec_policy kept = s->spec.retained;
+/* The refresh a decision starts with reads the page as the trace line shows
+ * it. */
+static void on_refresh(void *ctx, const sut *s) {
+  (void)ctx;
   trace_spec(s);
-  const root_spec_result refreshed = root_spec_consume(
-      &s->spec, s->mapped ? &spec_page : nullptr, &spec_scratch, present);
-  if (refreshed.outcome == root_spec_applied) {
+}
+
+/* Laws and coverage over one decision, then its trace line. */
+static void on_decided(void *ctx, const sut *s, const root_sut_decision *d) {
+  (void)ctx;
+  const root_child_record *record = &s->records[d->child];
+  if (d->refreshed.outcome == root_spec_applied) {
     cover.applied++;
-  } else if (!same_policy(&kept, &s->spec.retained)) {
+  } else if (!same_policy(&d->kept, &s->spec.retained)) {
     law_failed = true; /* a refresh that applied nothing changed the policy */
   }
-  root_child_record *record = &s->records[child];
-  const root_child_record before = *record;
-  const root_restart_inputs in = {
-      .child = child,
-      .compiled = compiled_of(child),
-      .hard_max = hard_max,
-      .entry = entry,
-      .clock_available = true,
-      .now_ticks = s->now,
-  };
-  const root_restart_plan_result plan =
-      root_restart_plan(&s->spec, record, &in);
-  switch (plan.action) {
+  switch (d->action) {
   case root_restart_ignore_gone:
     cover.ignored++;
     break;
   case root_restart_resume:
-    *record = plan.next;
-    root_status_note_restart(&s->status, child, s->now, true, child == beam);
     break;
   case root_restart_giveup_budget_exhausted:
   case root_restart_giveup_window_exhausted:
   case root_restart_giveup_lifetime_exhausted:
   case root_restart_giveup_no_entry:
     cover.giveups++;
-    root_record_give_up(record);
-    root_status_note_gone(&s->status, child, s->now, true);
     break;
   case root_restart_hold:
   case root_restart_quarantine:
-    /* These children are drivers and the BEAM, which are never held. */
-    CHECK(false);
+    /* This image has drivers and the BEAM only, which are never held. */
+    law_failed = true;
     break;
   }
-  if (!record_laws(&before, record, plan.action)) {
+  if (!record_laws(&d->before, record, d->action)) {
     law_failed = true;
-  }
-  if (s->mapped && s->status.enabled) {
-    const chryso_root_event outcome = {
-        .ticks = s->now,
-        .kind = chryso_root_event_kind_restart,
-        .child = (uint8_t)child,
-        .a = record->lifetime_count,
-    };
-    (void)root_status_publish(&s->status, &status_page, child, record, s->now,
-                              true, &outcome, 1);
   }
   if (trace_out != nullptr) {
     fprintf(trace_out,
             "decide child=%u action=%s state=%s lifetime=%u outcome=%s "
             "reason=%u record=%d retained=%llu budgets=",
-            child, action_names[plan.action],
+            d->child, action_names[d->action],
             record->state == root_child_gone ? "gone" : "live",
-            record->lifetime_count, outcome_names[refreshed.outcome],
-            (unsigned)refreshed.reason, refreshed.record,
+            record->lifetime_count, outcome_names[d->refreshed.outcome],
+            (unsigned)d->refreshed.reason, d->refreshed.record,
             (unsigned long long)s->spec.retained.generation);
     for (unsigned int c = 0; c < trace_children; c++) {
       fprintf(trace_out, "%s%u", c ? "," : "", s->spec.retained.budget[c]);
     }
     fprintf(trace_out, " seq=%llu\n", (unsigned long long)s->status.seq);
   }
-  return plan.action;
 }
 
-/* main.c's protected() and root_command_restart_child. */
-static void sut_command(sut *s, uint16_t opcode, uint64_t count,
-                        const uint64_t args[static root_command_words],
-                        step_out *out) {
-  s->calls++;
+static void on_command(void *ctx, const sut *s, uint16_t opcode, uint64_t count,
+                       const uint64_t args[static root_command_words]) {
+  (void)ctx;
   if (trace_out != nullptr) {
     fprintf(trace_out, "cmd op=%u count=%llu now=%llu", opcode,
             (unsigned long long)count, (unsigned long long)s->now);
     trace_words("args", args);
     fputc('\n', trace_out);
   }
-  const chryso_ctl_result framed =
-      root_command_frame(&s->cmd, pp, pp, opcode, count);
-  if (framed != chryso_ctl_result_ok) {
-    out->result = framed;
+}
+
+static void on_replied(void *ctx, const sut *s, const root_sut_reply *r) {
+  (void)ctx;
+  if (!r->framed) {
     if (trace_out != nullptr) {
       fprintf(trace_out, "reply result=%s values=0,0,0,0\n",
-              result_names[framed]);
+              result_names[r->result]);
     }
     return;
   }
-  const root_command_view view = {
-      .abi_version = chryso_abi_version,
-      .root_generation = s->status.root_generation,
-      .beam_incarnation = s->status.beam_incarnation,
-      .cntfrq = s->status.frequency,
-      .seq = s->status.seq,
-      .publishing = s->mapped && s->status.enabled,
-      .present_mask = present,
-      .driver_mask = drivers,
-      .child_count = chryso_child_count,
-      .records = s->records,
-  };
-  root_command_decision d =
-      root_command_decide(&s->cmd, &view, opcode, args, s->now, true);
-  out->result = d.result;
-  switch (d.result) {
+  switch (r->verdict) {
   case chryso_ctl_result_rate_limited:
     cover.rate_limited++;
     break;
@@ -449,89 +392,87 @@ static void sut_command(sut *s, uint16_t opcode, uint64_t count,
   default:
     break;
   }
-  /* Only an accepted RESTART_CHILD carries an action. */
-  if (d.action != root_command_none &&
-      (opcode != chryso_pp_opcode_restart_child ||
-       d.result != chryso_ctl_result_ok)) {
+  /* Only an accepted RESTART_CHILD carries an action in this image. */
+  if (r->action != root_command_none &&
+      (r->opcode != chryso_pp_opcode_restart_child ||
+       r->verdict != chryso_ctl_result_ok)) {
     law_failed = true;
   }
-  if (d.action == root_command_restart) {
-    const unsigned int child = d.child.value;
-    const root_restart_action action = sut_decide(s, child);
-    out->refreshed = true;
-    out->decided = true;
-    out->accepted_restart = true;
-    out->child = child;
-    out->action = action;
-    if (action == root_restart_ignore_gone) {
-      d.result = chryso_ctl_result_refused;
-    } else {
-      cover.accepted_restarts++;
-      d.values[0] = action == root_restart_resume
-                        ? chryso_root_event_kind_restart
-                        : chryso_root_event_kind_giveup;
-      d.values[2] = s->records[child].lifetime_count;
-      d.values[3] = s->status.seq;
-      root_command_complete(&s->cmd, &d);
-    }
+  if (r->decided && r->decision.action != root_restart_ignore_gone) {
+    cover.accepted_restarts++;
   }
   if (trace_out != nullptr) {
-    fprintf(trace_out, "reply result=%s", result_names[d.result]);
-    trace_words("values", d.values);
+    fprintf(trace_out, "reply result=%s", result_names[r->result]);
+    trace_words("values", r->values);
     fprintf(trace_out, " tokens=%u\n", s->cmd.tokens);
   }
   if (s->cmd.tokens > tokens) {
     law_failed = true; /* tokens above capacity */
   }
-  s->have_last = true;
-  s->last_opcode = opcode;
-  memcpy(s->last_args, args, sizeof(s->last_args));
+}
+
+/* This suite's image: drivers 0 to 3, the BEAM at 5, no slots. */
+static void sut_init(sut *s, bool mapped) {
+  root_image image = {
+      .present = present,
+      .drivers = drivers,
+      .beam = beam,
+      .hard_max = hard_max,
+      .entry = entry,
+      .pp = pp,
+      .tokens = tokens,
+      .refill_ticks = refill_ticks,
+      .cntfrq = 62500000,
+      .boot_now = 1000,
+      .mapped = mapped,
+  };
+  for (unsigned int c = 0; c < chryso_child_count; c++) {
+    image.compiled[c] = compiled_of(c);
+  }
+  const root_sut_hooks hooks = {
+      .refresh = on_refresh,
+      .decided = on_decided,
+      .command = on_command,
+      .replied = on_replied,
+  };
+  root_sut_init(s, &image, hooks);
+  last_cmd.have = false;
+}
+
+static root_restart_action sut_decide(sut *s, unsigned int child) {
+  return root_sut_fault(s, child).action;
+}
+
+static void sut_command(sut *s, uint16_t opcode, uint64_t count,
+                        const uint64_t args[static root_command_words],
+                        step_out *out) {
+  const root_sut_reply r = root_sut_command(s, opcode, count, args);
+  out->result = r.verdict;
+  if (!r.framed) {
+    return;
+  }
+  if (r.decided) {
+    out->refreshed = true;
+    out->decided = true;
+    out->accepted_restart = true;
+    out->child = r.decision.child;
+    out->action = r.decision.action;
+  }
+  last_cmd.have = true;
+  last_cmd.opcode = opcode;
+  memcpy(last_cmd.args, args, sizeof(last_cmd.args));
 }
 
 static void sut_spec_commit(sut *s, unsigned int steps, uint32_t value) {
   uint32_t budget[chryso_child_count] = {};
-  uint8_t desired[chryso_child_count] = {};
   for (unsigned int c = 0; c < chryso_child_count; c++) {
     if (is_present(c)) {
       budget[c] = budget_for(value, c);
-      desired[c] = chryso_root_desired_running;
     }
   }
-  spec_writer writer = {};
-  spec_writer_init(&writer);
-  if (spec_writer_begin(&writer, &spec_page, ++s->generation, budget,
-                        desired) != spec_write_ok) {
-    return;
+  if (root_sut_commit(s, budget, steps) == root_sut_commit_broken) {
+    law_failed = true;
   }
-  for (unsigned int i = 0; i < steps && i < spec_writer_step_count; i++) {
-    if (spec_writer_step(&writer, (spec_writer_step_kind)i) != spec_write_ok) {
-      law_failed = true;
-      return;
-    }
-  }
-}
-
-static uint32_t active_bank(void) {
-  return atomic_load(&spec_page.header.active_bank);
-}
-
-static bool spec_header_written(void) {
-  const uint8_t *bytes = (const uint8_t *)&spec_page;
-  for (size_t i = 0; i < sizeof(chryso_spec_header); i++) {
-    if (bytes[i] != 0) {
-      return true;
-    }
-  }
-  return false;
-}
-
-/* Flips one budget byte of the active bank without resealing it. */
-static void sut_spec_corrupt(void) {
-  if (!spec_header_written()) {
-    return;
-  }
-  uint8_t *bank = (uint8_t *)&spec_page.banks[active_bank()];
-  bank[offsetof(chryso_spec_bank, budget)] ^= 0x40;
 }
 
 static step_out sut_step(sut *s, const event *e) {
@@ -554,9 +495,9 @@ static step_out sut_step(sut *s, const event *e) {
     uint16_t opcode = chryso_pp_opcode_restart_child;
     if (e->variant == 1) {
       args[2] = s->status.seq + 2;
-    } else if (e->variant == 2 && s->have_last) {
-      opcode = s->last_opcode;
-      memcpy(args, s->last_args, sizeof(args));
+    } else if (e->variant == 2 && last_cmd.have) {
+      opcode = last_cmd.opcode;
+      memcpy(args, last_cmd.args, sizeof(args));
     }
     sut_command(s, opcode, root_command_words, args, &out);
     break;
@@ -596,10 +537,10 @@ static step_out sut_step(sut *s, const event *e) {
     sut_spec_commit(s, e->variant, e->value);
     break;
   case ev_spec_corrupt:
-    sut_spec_corrupt();
+    root_sut_corrupt(s);
     break;
   case ev_tick:
-    s->now += e->value;
+    root_sut_tick(s, e->value);
     break;
   case ev_direct:
     out.child = e->child;
@@ -1370,7 +1311,7 @@ static bool emit_traces(const char *dir) {
     const bool mapped = t % 4 != 3;
     prop_rng rng = prop_seed(UINT64_C(0x9e3779b97f4a7c15) + t);
     const size_t count = generate(&rng, events, (unsigned int)(t % 4), false);
-    sut s = {};
+    static sut s;
     sut_init(&s, mapped);
     fprintf(trace_out,
             "init mapped=%d now=%llu tokens=%u refill=%llu hard_max=%u "

@@ -9,7 +9,8 @@ behind it, moves slot 1 to a new live generation, and releases:
 - fresh: every queued read shows the change (slot 1's Root row going from
   unset to stopped) made after the held read began,
   so each was answered from an observation taken after it arrived
-- one observation: every queued `read_slot` agrees with the queued snapshot
+- one observation: every queued `read_slot` agrees with the queued snapshot,
+  and every queued `slot` read is that snapshot's row with its fence
 - bounded wait: the command behind the reads is answered with no more pool
   reads than that one batch
 
@@ -17,18 +18,22 @@ The scan law (W25): the scan tick hints every slot the port last saw live,
 whoever started it, so a lost wake-up on a slot started outside the port
 (the pool fixture's, or one adopted after a BEAM reset) is recovered too.
 
+The period law (W72): sixteen lifecycles started at different times settle
+on one phase, so a period costs a few pool reads and not one per slot.
+
 | Planted defect | Caught by |
 |---|---|
 | the scan hinting only the slots this port committed (the code before W25) | the scan woke slot 1 anyway |
 | each read served alone, no batch (`f12`) | bounded work, bounded wait |
 | the batch answered from the previous batch's observation (`f13`) | fresh |
+| each controller's period counted from its own last read (the code before W72) | sixteen lifecycles share a period's reads |
 """.
 -include_lib("eunit/include/eunit.hrl").
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
 
 -define(LAYOUT, #{classes => [0, 0, 1], child_base => 6}).
 -define(PORT, chryso_pool_port).
--define(QUEUED, 20).
+-define(QUEUED, 24).
 
 batch_test_() ->
     {setup, fun setup/0, fun cleanup/1, fun queued_reads_share_one_fresh_observation/1}.
@@ -61,6 +66,51 @@ the_scan_hints_a_slot_it_did_not_commit(_Port) ->
         {"the scan woke slot 1 anyway", ?_assert(After > Before)}
     ].
 
+%% W72: ten periods of 200 ms, each at most five pool reads, where a phase
+%% per slot costs about sixteen.
+period_test_() ->
+    {setup, fun period_setup/0, fun period_cleanup/1, fun sixteen_lifecycles_share_a_period/1}.
+
+period_setup() ->
+    ok = pool_counting_device:setup(),
+    Classes = lists:duplicate(12, 0) ++ lists:duplicate(4, 1),
+    Layout = #{classes => Classes, child_base => 6},
+    Slots = lists:seq(0, 15),
+    {ok, _} = chryso_fake_pool:start(Layout),
+    {ok, Port} = chryso_pool_port:start_link(pool_counting_device, Layout, #{scan_ms => 0}),
+    {ok, Status} = chryso_slot_status:start_link(#{K => chryso_slots:life(K) || K <- Slots}),
+    Config = (pool_test_config:base({12, 4, 6}))#{resync_ms := 200},
+    Lives = lists:map(
+        fun(K) ->
+            timer:sleep(12),
+            {ok, P} = chryso_controller:start_link(
+                chryso_slots:life(K), chryso_slots:unit_spec(Config, K, 1)
+            ),
+            P
+        end,
+        Slots
+    ),
+    Pids = Lives ++ [Status, Port],
+    [unlink(P) || P <- Pids],
+    Pids.
+
+period_cleanup(Pids) ->
+    [slot_split_rig:kill(P) || P <- Pids],
+    ok = chryso_fake_pool:stop(),
+    ok = pool_counting_device:teardown().
+
+sixteen_lifecycles_share_a_period(_) ->
+    timer:sleep(400),
+    Rows = maps:size(chryso_slot_status:rows()),
+    Before = pool_counting_device:reads(),
+    timer:sleep(2000),
+    Reads = pool_counting_device:reads() - Before,
+    [
+        {"every lifecycle reads", ?_assertEqual(16, Rows)},
+        {"sixteen lifecycles share a period's reads", ?_assertMatch(N when N >= 5, Reads)},
+        {"sixteen lifecycles share a period's reads", ?_assertMatch(N when N =< 50, Reads)}
+    ].
+
 setup() ->
     ok = pool_counting_device:setup(),
     {ok, _} = chryso_fake_pool:start(?LAYOUT),
@@ -89,7 +139,16 @@ queued_reads_share_one_fresh_observation(Port) ->
         end,
     HeldReads = pool_counting_device:reads(),
     %% Every kind of read, and a read of every slot, several times over.
-    Kinds = [snapshot, completions, {read_slot, 0}, {read_slot, 1}, {read_slot, 2}],
+    Kinds = [
+        snapshot,
+        completions,
+        {read_slot, 0},
+        {read_slot, 1},
+        {read_slot, 2},
+        {slot, 0},
+        {slot, 1},
+        {slot, 2}
+    ],
     Reads = [lists:nth(I rem length(Kinds) + 1, Kinds) || I <- lists:seq(1, ?QUEUED)],
     [_ = ask(R) || R <- Reads],
     %% A command behind the reads: it must not jump them, and must wait for
@@ -135,6 +194,23 @@ queued_reads_share_one_fresh_observation(Port) ->
                      || S <- maps:get(slots, Snap)
                     ])
                 ]
+            )},
+        {"one observation: each slot read is the snapshot's row and fence",
+            ?_assertEqual(
+                [],
+                [
+                    K
+                 || {{slot, K}, Answer} <- Queued,
+                    not lists:member(Answer#{slot => K}, [
+                        S#{fence => maps:get(fence, Snap)}
+                     || S <- maps:get(slots, Snap)
+                    ])
+                ]
+            )},
+        {"fresh: every queued slot read of slot 1 sees the row stopped",
+            ?_assertEqual(
+                [stopped],
+                lists:usort([St || {{slot, 1}, #{root := #{state := St}}} <- Queued])
             )},
         {"bounded wait: the command waited for that one batch at most",
             ?_assert(CommandReads =< HeldReads + 1)}

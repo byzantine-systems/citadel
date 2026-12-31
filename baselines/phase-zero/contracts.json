@@ -37,7 +37,8 @@
       "every PropEr law of Root's model holds: policy absorption and monotonicity, spec rejection identity and generation monotonicity, fenced idempotence, bucket bounds and rate, composed noninterference",
       "the Erlang model of Root reproduces every decision and reply in the C units' differential traces",
       "a fenced intent sent across Erlang distribution has exactly one effect under lost replies and dropped connections",
-      "the console frame codec keeps its laws: round trip, chunk invariance, soundness under a shuffle with other writers, prefix stability and completeness"
+      "the console frame codec keeps its laws: round trip, chunk invariance, soundness under a shuffle with other writers, prefix stability and completeness",
+      "the dispatcher's pure core answers every trace of the Quint spec of the pool request path as the spec's dispatcher does: the same answers, open requests and routed slot counters after every step, every device call one the core had already emitted, and every answer class, probe outcome and settle class reached"
     ]
   },
   "orchestrator-erlang": {
@@ -107,7 +108,8 @@
       "the wake pipe, trace ring and drain decisions match their transition tables and counter models",
       "the Hegel harness reports, shrinks and replays a failure, fixes its draws by seed, and counts a spent choice budget as an overrun",
       "the arena's model law holds on Hegel's engine as on prop.c",
-      "the /dev/chrysoctl owner machine holds its table, ownership, call, reply and single-delivery laws over swarmed boundary-value sequences on both engines, and every class those laws need is reached"
+      "the /dev/chrysoctl owner machine holds its table, ownership, call, reply and single-delivery laws over swarmed boundary-value sequences on both engines, and every class those laws need is reached",
+      "Root's C units, composed as main.c composes them, answer every step of the Quint spec's trace corpus line for line, and every slot command row, decision and reply result is reached"
     ]
   },
   "test-modules": {
@@ -173,7 +175,8 @@
       "a planted CRC change or driver fragment in a frame is refused as damaged",
       "the fast frame reader equals the bytewise reference on generated logs",
       "the fault model's orchestrator steps keep their laws: a want is a restart through the orchestrator, a rewant and a look change nothing, a look reads Root alone, nothing is commanded without a status page, and a reset forgets every want",
-      "the fault model's condition table agrees with chryso_condition on every row of the Erlang condition vectors"
+      "the fault model's condition table agrees with chryso_condition on every row of the Erlang condition vectors",
+      "the fault model's Root answers every driver fault and commanded driver restart in the Quint spec's traces exactly as the spec does, up to the first committed spec that changes the drivers' budget, and every skipped step leaves the drivers' records as they were"
     ]
   },
   "testbed-boot": {
@@ -452,6 +455,36 @@
     "kind": "pure",
     "protects": [
       "every pool gate rule fails for every slot, page, mapper and allowlisted symbol it covers, on in-memory mutants of the real pool-image capDL and worker.elf, after the untouched files pass"
+    ]
+  },
+  "quint-spec": {
+    "kind": "pure",
+    "protects": [
+      "every module of the Root spec typechecks and every run test passes",
+      "the restart, fence and slot laws show no counterexample over 10000 sampled walks of 100 steps while every witness is reached",
+      "each law kills its planted defect in a copy of the spec"
+    ]
+  },
+  "quint-pool-spec": {
+    "kind": "pure",
+    "protects": [
+      "every module of the pool request path spec typechecks and every run test passes, among them a lost wake recovered only by the scan",
+      "the answer, settle, credit, announce, routing, drain and one-out laws show no counterexample over 10000 sampled walks of 100 steps while every witness is reached",
+      "each law kills its planted defect in a copy of the spec"
+    ]
+  },
+  "quint-fleet-spec": {
+    "kind": "pure",
+    "protects": [
+      "every module of the fleet spec typechecks and every run test passes, among them convergence after a random walk and the crash interleavings",
+      "the one-slot, follow, budget, poison, adoption, gate and stale-tell laws show no counterexample over 10000 sampled walks of 100 steps while every witness is reached",
+      "each law kills its planted defect in a copy of the spec"
+    ]
+  },
+  "quint-verify": {
+    "kind": "pure",
+    "protects": [
+      "the restart, fence and slot laws hold in every execution of the Root spec up to 3 steps (Apalache)"
     ]
   }
 }

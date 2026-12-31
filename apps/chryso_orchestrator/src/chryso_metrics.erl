@@ -138,7 +138,7 @@ init(#{period_ms := Period, ring := Cap, classes := Classes} = Config) when
 ->
     Counters = atomics:new(2 * length(?KINDS), [{signed, false}]),
     Servers = maps:merge(
-        #{snapshot => chryso_pool_port, fleet => chryso_pool_fleet, dispatch => chryso_dispatch},
+        #{snapshot => chryso_pool_port, fleet => chryso_slot_status, dispatch => chryso_dispatch},
         maps:get(servers, Config, #{})
     ),
     D = #{
@@ -261,7 +261,7 @@ start_read(By, #{servers := Servers} = D0) ->
     D#{reqs := Reqs, read := #{by => By, at => now_ms(), got => #{}}}.
 
 request(snapshot) -> snapshot;
-request(fleet) -> model;
+request(fleet) -> views;
 request(dispatch) -> stats.
 
 answered(Label, {reply, Value}, #{read := #{got := Got} = Read} = D) ->
@@ -281,11 +281,10 @@ complete(#{read := #{got := Got}} = D) when map_size(Got) =:= 3 ->
 complete(D) ->
     D.
 
-%% The fleet answers its model, and `chryso_slot_fleet:view/1` is total on
-%% one: a crash here is a bug, which crashes the sampler, contained by
-%% `chryso_metrics_sup`, never a quiet `unreadable`.
-decode(fleet, Model) ->
-    chryso_slot_fleet:view(Model);
+%% The status process answers each published slot's view: the fleet's view
+%% is each one's lifecycle, and a slot with none is left out.
+decode(fleet, Views) when is_map(Views) ->
+    #{K => Life || K := #{life := Life} <- Views};
 decode(_Label, Value) when is_map(Value) ->
     Value;
 decode(_Label, _Value) ->

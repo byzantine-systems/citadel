@@ -9,7 +9,8 @@ view (any of the life's eight phases, or absent) and its snapshot facts
 half the time, so joins and every way to miss one are both met. The join is
 restated here over the slot's facts, and checked two more ways: the six
 counts of a class sum to its slots, and breaking one part of a joined
-slot's join moves exactly one slot from ready to pending (metamorphic).
+slot's join moves exactly one slot from ready to pending (metamorphic). A
+class with an absent slot has no count at all.
 
 M6 runs `prop_dispatch_core`'s simulated pool and reads
 `chryso_dispatch_core:stats/2` after every step, so the dispatcher figures
@@ -27,6 +28,9 @@ are held to the conservation laws over real histories, not built inputs.
 | M5 start to ready | an older start's `ready_at` reported (`R - S` clamped at 0) | prop_start_to_ready |
 | windows | the window passed to `samples/3` ignored | prop_start_to_ready |
 | M1 here | a missing snapshot read as an empty pool | prop_unreadable_is_never_zero |
+| M1 here | an absent slot counted unassigned | prop_ready_is_the_join, prop_unreadable_is_never_zero |
+| M1 here | an absent slot making every class unreadable | prop_ready_is_the_join, prop_unreadable_is_never_zero |
+| M1 here | an absent slot making only `slots_unassigned` unreadable | prop_ready_is_the_join, prop_unreadable_is_never_zero |
 | M7 bounded labels | the slot's owner as a label | prop_labels_are_bounded |
 | M7 label values | the slot index given as the `class` label | prop_labels_are_bounded |
 | M5 start to ready moves | the figure taken as `ready_at` alone, not from the start | prop_start_to_ready_moves |
@@ -135,7 +139,8 @@ inputs({Classes, Slots, Fence}) ->
 %% A class's ready count is its slots the fleet calls ready whose Root row is
 %% live and whose worker page is ready, both at the fleet's generation; the
 %% six counts sum to the class's slots; and breaking one part of a joined
-%% slot's join moves it from ready to pending.
+%% slot's join moves it from ready to pending. A class with an absent slot
+%% has none of the six, before the break and after it.
 prop_ready_is_the_join() ->
     ?FORALL(
         {{Classes, Slots, _} = Pool, Break, Pick},
@@ -147,15 +152,28 @@ prop_ready_is_the_join() ->
         begin
             In = inputs(Pool),
             Counts = counts(chryso_pool_metrics:samples(In, ?NOW)),
+            Whole = [C || C <- lists:usort(Classes), whole(C, Classes, Slots)],
             Want =
                 #{
-                    C => length([x || {C1, S} <- lists:zip(Classes, Slots), C1 =:= C, joined(S)])
+                    C =>
+                        case lists:member(C, Whole) of
+                            true ->
+                                length([
+                                    x
+                                 || {C1, S} <- lists:zip(Classes, Slots), C1 =:= C, joined(S)
+                                ]);
+                            false ->
+                                none
+                        end
                  || C <- Classes
                 },
             Sums = lists:all(
                 fun(C) ->
-                    lists:sum([maps:get({M, C}, Counts) || M <- ?COUNTS]) =:=
-                        length([x || C1 <- Classes, C1 =:= C])
+                    Six = [maps:get({M, C}, Counts) || M <- ?COUNTS],
+                    case lists:member(C, Whole) of
+                        true -> lists:sum(Six) =:= length([x || C1 <- Classes, C1 =:= C]);
+                        false -> Six =:= lists:duplicate(6, none)
+                    end
                 end,
                 lists:usort(Classes)
             ),
@@ -175,15 +193,25 @@ prop_ready_is_the_join() ->
                             )
                         ),
                         After = counts(chryso_pool_metrics:samples(Broken, ?NOW)),
-                        maps:get({slots_ready, C}, After) =:= maps:get({slots_ready, C}, Counts) - 1 andalso
-                            maps:get({slots_pending, C}, After) =:=
-                                maps:get({slots_pending, C}, Counts) + 1
+                        case lists:member(C, Whole) of
+                            true ->
+                                maps:get({slots_ready, C}, After) =:=
+                                    maps:get({slots_ready, C}, Counts) - 1 andalso
+                                    maps:get({slots_pending, C}, After) =:=
+                                        maps:get({slots_pending, C}, Counts) + 1;
+                            false ->
+                                After =:= Counts
+                        end
                 end,
             Ready = #{C => maps:get({slots_ready, C}, Counts) || C <- Classes},
             ?WHENFAIL(
                 io:format("want ~p~ngot ~p~n", [Want, Ready]),
                 aggregate(
-                    [{joined, length(Joined) > 0}, {broken, Break}],
+                    [
+                        {joined, length(Joined) > 0},
+                        {broken, Break},
+                        {absent, length(lists:usort(Classes)) - length(Whole)}
+                    ],
                     Ready =:= Want andalso Sums andalso Moves
                 )
             )
@@ -198,6 +226,12 @@ joined(
     true;
 joined(_) ->
     false.
+
+%% Whether every slot of class `C` has a view.
+whole(C, Classes, Slots) ->
+    lists:all(
+        fun({C1, {Present, _, _, _}}) -> C1 =/= C orelse Present end, lists:zip(Classes, Slots)
+    ).
 
 break(fleet, {P, V, R, W}) -> {P, V#{phase := starting}, R, W};
 break(root_state, {P, V, R, W}) -> {P, V, R#{state := stopped}, W};
@@ -428,15 +462,23 @@ conserved(#{offered := O, admitted := A, terminal := T, pending := P, in_flight 
 %% --- M1 here ----------------------------------------------------------------------
 
 %% An unreadable snapshot, fleet or dispatcher makes its samples
-%% `unreadable`: none has a value.
+%% `unreadable`: none has a value. So does one slot's missing view, for its
+%% class's counts and no other sample.
 prop_unreadable_is_never_zero() ->
     ?FORALL(
-        {Pool, Lost},
+        {{Classes, _, _} = Pool, Lost0, Pick},
         {
-            ?LET(P, pool(), setelement(3, P, #{root_generation => 1, seq => 2})),
-            oneof([snapshot, fence, fleet, dispatch])
+            ?LET(P, pool(), present(setelement(3, P, #{root_generation => 1, seq => 2}))),
+            oneof([snapshot, fence, fleet, dispatch, view]),
+            range(0, 15)
         },
         begin
+            Gone = Pick rem length(Classes),
+            Lost =
+                case Lost0 of
+                    view -> {view, lists:nth(Gone + 1, Classes)};
+                    _ -> Lost0
+                end,
             %% Every input readable, then exactly one lost.
             In0 = (inputs(Pool))#{
                 dispatch := #{
@@ -448,13 +490,14 @@ prop_unreadable_is_never_zero() ->
             In =
                 case Lost of
                     fence -> In0#{snapshot := (maps:get(snapshot, In0))#{fence := none}};
+                    {view, _} -> In0#{fleet := maps:remove(Gone, maps:get(fleet, In0))};
                     _ -> In0#{Lost := unreadable}
                 end,
             Samples = chryso_pool_metrics:samples(In, ?NOW),
             Hit = [S || S <- Samples, lost_by(Lost, S)],
             Rest = [S || S <- Samples, not lost_by(Lost, S)],
             collect(
-                Lost,
+                Lost0,
                 Hit =/= [] andalso
                     lists:all(
                         fun(S) ->
@@ -469,9 +512,18 @@ prop_unreadable_is_never_zero() ->
     ).
 
 %% Which samples a lost input owns: the class counts for the snapshot, its
-%% fence or the fleet; the dispatcher figures for the dispatcher.
-lost_by(dispatch, S) -> not maps:is_key(class, chryso_metric:labels(S));
-lost_by(_, S) -> lists:member(chryso_metric:metric(S), ?COUNTS).
+%% fence or the fleet; one class's counts for a slot's view; the dispatcher
+%% figures for the dispatcher.
+lost_by(dispatch, S) ->
+    not maps:is_key(class, chryso_metric:labels(S));
+lost_by({view, C}, S) ->
+    lost_by(fleet, S) andalso maps:get(class, chryso_metric:labels(S)) =:= C;
+lost_by(_, S) ->
+    lists:member(chryso_metric:metric(S), ?COUNTS).
+
+%% The pool with a view for every slot.
+present({Classes, Slots, Fence}) ->
+    {Classes, [setelement(1, S, true) || S <- Slots], Fence}.
 
 %% --- M7 ---------------------------------------------------------------------------
 

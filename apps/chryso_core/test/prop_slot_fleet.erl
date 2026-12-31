@@ -20,6 +20,16 @@ keeps that pair as the witness that the product is not everything.
 | P1 poison | a pardon that does not clear the tally | prop_poison_budget |
 | R1 adoption | a stopped slot's identity adopted | prop_adoption |
 | R1 adoption | a workload adopted by every slot naming it | prop_adoption |
+| W1 wake | no timer while a command is out (S41) | prop_wake_is_the_earliest_deadline |
+| W1 wake | the latest slot deadline kept | prop_wake_is_the_earliest_deadline |
+| C1 since | the condition rebuilt at every report (S42) | prop_ready_since_moves_with_status |
+
+C1: a slot's `ready` condition keeps `since` at the fleet time its status
+last changed.
+
+W1: the wake names the earliest of the slots' own deadlines, with or
+without a command out, and waits exactly while one is out.
+`prop_wake_reaches_a_deadline_in_flight` is its reach claim.
 """.
 -include_lib("proper/include/proper.hrl").
 
@@ -30,7 +40,10 @@ keeps that pair as the witness that the product is not everything.
     prop_lowest_free_slot/0,
     prop_budget_holds/0,
     prop_poison_budget/0,
-    prop_adoption/0
+    prop_adoption/0,
+    prop_ready_since_moves_with_status/0,
+    prop_wake_is_the_earliest_deadline/0,
+    prop_wake_reaches_a_deadline_in_flight/0
 ]).
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
 
@@ -39,8 +52,11 @@ keeps that pair as the witness that the product is not everything.
 params(Budget) ->
     #{
         classes => ?CLASSES,
+        poison_budget => 2,
         life => #{
             start_deadline_ms => 400,
+            drain_deadline_ms => 30000,
+            settle_deadline_ms => 5000,
             command_ms => 30,
             backoff => #{
                 first_ms => 10,
@@ -168,6 +184,111 @@ prop_slots_commute() ->
             aggregate(Phases, Serial =:= Mixed)
         end
     ).
+
+%% C1. The fleet's clock ticks before every input, and the test keeps its own
+%% record of each slot's status and the tick it last changed at.
+prop_ready_since_moves_with_status() ->
+    ?FORALL(
+        {Ts, Seed, Dts},
+        {traces(), integer(), non_empty(list(range(1, 50)))},
+        begin
+            %% Slots 0 and 2 start ready, at time 0, so a status can change.
+            M0 = two_ready(fleet(unlimited)),
+            Inputs = interleave(Ts, Seed),
+            Start =
+                #{
+                    K => {chryso_slot_life:phase(L) =:= ready, 0}
+                 || K := L <- chryso_slot_fleet:slots(M0)
+                },
+            {_, _, _, Bad, Flips} = lists:foldl(
+                fun since_step/2, {M0, 0, Start, [], 0}, clock(Inputs, Dts)
+            ),
+            ?WHENFAIL(
+                io:format("{input, slot, since, wanted}: ~p~n", [lists:reverse(Bad)]),
+                aggregate([{flips, min(Flips, 3)}], Bad =:= [])
+            )
+        end
+    ).
+
+clock(Inputs, Dts) ->
+    N = length(Inputs),
+    lists:zip(Inputs, lists:sublist(lists:append(lists:duplicate(N, Dts)), N)).
+
+since_step({Input, Dt}, {M0, Now0, Want0, Bad, Flips}) ->
+    Now = Now0 + Dt,
+    M = run(M0, [{tick, Now}, Input]),
+    #{conditions := Conds} = chryso_slot_fleet:report(M),
+    Want =
+        #{
+            K =>
+                case chryso_slot_life:phase(L) =:= ready of
+                    Was -> {Was, Since};
+                    Is -> {Is, Now}
+                end
+         || K := L <- chryso_slot_fleet:slots(M), {Was, Since} <- [maps:get(K, Want0)]
+        },
+    Wrong = [
+        {Input, K, Got, Since}
+     || K := {_, Since} <- Want,
+        #{since := Got} <- [chryso_cond:get(ready, maps:get(K, Conds))],
+        Got =/= Since
+    ],
+    Flipped = length([K || K := {S, _} <- Want, element(1, maps:get(K, Want0)) =/= S]),
+    {M, Now, Want, Wrong ++ Bad, Flips + Flipped}.
+
+%% W1, judged against each slot's own deadline, never the fleet's fold.
+prop_wake_is_the_earliest_deadline() ->
+    ?FORALL(
+        {Ts, Seed},
+        {traces(), integer()},
+        begin
+            M = run(fleet(unlimited), interleave(Ts, Seed)),
+            {Flight, Want, Wake} = wake_case(M),
+            #{wait := Wait} = chryso_wake:view(Wake),
+            ?WHENFAIL(
+                io:format("wake ~p, earliest ~p, ~p~n", [chryso_wake:view(Wake), Want, Flight]),
+                aggregate(
+                    [{Flight, Want =/= none}],
+                    chryso_wake:next(Wake) =:= Want andalso Wait =:= (Flight =:= in_flight)
+                )
+            )
+        end
+    ).
+
+%% One batch at size 10, resized at the lists since PropEr's first case is
+%% size 1. Drawn from the run's own seed, so a failure replays and shrinks.
+prop_wake_reaches_a_deadline_in_flight() ->
+    proper:numtests(
+        1,
+        ?FORALL(
+            Cases,
+            vector(60, {[resize(10, list(local(K))) || K <- [0, 1, 2]], integer(0, 1 bsl 30)}),
+            begin
+                Seen = [
+                    {Flight, Want =/= none}
+                 || {Ts, Seed} <- Cases,
+                    {Flight, Want, _} <- [wake_case(run(fleet(unlimited), interleave(Ts, Seed)))]
+                ],
+                ?WHENFAIL(
+                    io:format("seen ~p of ~p~n", [lists:usort(Seen), length(Cases)]),
+                    lists:member({in_flight, true}, Seen)
+                )
+            end
+        )
+    ).
+
+wake_case(M) ->
+    #{wake := Wake} = chryso_slot_fleet:report(M),
+    Ats = [
+        At
+     || _ := L <- chryso_slot_fleet:slots(M), At <- [chryso_slot_life:wake(L)], At =/= none
+    ],
+    Want =
+        case Ats of
+            [] -> none;
+            _ -> lists:min(Ats)
+        end,
+    {chryso_slot_fleet:phase(M), Want, Wake}.
 
 %% Two ready slots and a budget of one: whichever release is admitted
 %% first wins, so the two orders end differently.

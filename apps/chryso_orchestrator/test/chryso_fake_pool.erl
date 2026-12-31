@@ -5,9 +5,9 @@ read as real `/dev/chrysopool` and `/dev/chrysostat` bytes through the
 codec, so `chryso_pool_page` and `chryso_pool_port` run unchanged against it.
 
 Identities and workers are kept as terms and rendered to pages on every
-read. Ticks are microseconds since the fake started, on one clock for Root's
-counter and the workers' heartbeat stamps, so a stamp is never later than the
-counter of a read that follows it, as on one core.
+read. Ticks are microseconds since the fake started. Root's counter is taken
+when Root publishes, so a worker that answers afterwards is stamped later than
+it for as long as Root stays quiet, as on the guest (W83).
 
 The bump restates `runtime_pool_round_decide` (`runtime_pool_device.c`), in
 its order: `bad_slot`, `dormant`, `invalid_identity`, `stale`, `exhausted`,
@@ -68,8 +68,9 @@ notification, which only a later wake (a tick's hint) recovers.
 
 -export([read_pool/0, read_root/0, open_cmd/0, call/2, close/1]).
 -export([start/1, stop/0, want/3, mode/2, corrupt_identity/1, near_exhaustion/1]).
+-export([hold_commits/0]).
 -export([drop_next/0, busy_next/0, held/0, bumps/0, round/1]).
--export([stop_row/1, start/2, wake_mode/2, wakes/1, queued/2]).
+-export([stop_row/1, quarantine/1, start/2, wake_mode/2, wakes/1, queued/2]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
 
@@ -98,6 +99,9 @@ mode(K, Mode) -> gen_server:call(?NAME, {mode, K, Mode}).
 corrupt_identity(K) -> gen_server:call(?NAME, {corrupt, K}).
 %% The round word one bump short of exhaustion.
 near_exhaustion(K) -> gen_server:call(?NAME, {near, K}).
+%% From here on every commit is refused `not_stopped`: only `want/3` writes an
+%% identity.
+hold_commits() -> gen_server:call(?NAME, hold_commits).
 drop_next() -> gen_server:call(?NAME, drop_next).
 busy_next() -> gen_server:call(?NAME, busy_next).
 held() -> gen_server:call(?NAME, held).
@@ -106,6 +110,8 @@ bumps() -> gen_server:call(?NAME, bumps).
 round(K) -> gen_server:call(?NAME, {round, K}).
 %% Root's row for slot K stopped at its generation, as Root holds a slot.
 stop_row(K) -> gen_server:call(?NAME, {stop_row, K}).
+%% Root quarantines the slot: its lifetime count rises, as in root's `slot_step`.
+quarantine(K) -> gen_server:call(?NAME, {quarantine, K}).
 %% START_SLOT at generation G: the row goes live and the worker comes up
 %% ready at G with an empty completion journal.
 start(K, G) -> gen_server:call(?NAME, {start, K, G}).
@@ -133,9 +139,11 @@ init(#{classes := Classes, child_base := Base}) ->
         base => Base,
         slots => Slots,
         seq => 2,
+        published => 1,
         drop => false,
         busy => false,
         held => none,
+        commits => true,
         bumps => #{}
     }}.
 
@@ -145,6 +153,7 @@ slot(Class) ->
         identity => none,
         mode => idle,
         row => {unset, 0},
+        lifetime => 0,
         worker => none,
         requests => none,
         completions => none,
@@ -167,6 +176,10 @@ handle_call(read_pool, _From, #{slots := Slots} = S) ->
 handle_call({stop_row, K}, _From, #{slots := Slots} = S) ->
     #{K := #{row := {_, G}} = Slot} = Slots,
     {reply, ok, root_changed(S#{slots := Slots#{K := Slot#{row := {stopped, G}}}})};
+handle_call({quarantine, K}, _From, #{slots := Slots} = S) ->
+    #{K := #{row := {_, G}, lifetime := L} = Slot} = Slots,
+    Slot1 = Slot#{row := {quarantined, G}, lifetime := L + 1},
+    {reply, ok, root_changed(S#{slots := Slots#{K := Slot1}})};
 handle_call({start, K, G}, _From, #{slots := Slots} = S) ->
     #{K := #{identity := #{generation := G, crc := Crc}} = Slot} = Slots,
     Worker = #{
@@ -267,6 +280,8 @@ handle_call(drop_next, _From, S) ->
     {reply, ok, S#{drop := true}};
 handle_call(busy_next, _From, S) ->
     {reply, ok, S#{busy := true}};
+handle_call(hold_commits, _From, S) ->
+    {reply, ok, S#{commits := false}};
 handle_call(held, _From, #{held := H} = S) ->
     {reply, H =/= none, S};
 handle_call(bumps, _From, #{bumps := B} = S) ->
@@ -287,7 +302,7 @@ command(?CHRYSO_POOL_OP_BUMP_ROUND, K, G, _Body, Now, S) ->
     {Result, Round, Ticks, 0, S1};
 command(_Op, K, _G, _Body, _Now, #{slots := Slots} = S) when not is_map_key(K, Slots) ->
     {bad_slot, 0, 0, 0, S};
-command(?CHRYSO_POOL_OP_COMMIT_IDENTITY, K, G, Body, _Now, #{slots := Slots} = S) ->
+command(?CHRYSO_POOL_OP_COMMIT_IDENTITY, K, G, Body, _Now, #{slots := Slots, commits := Taken} = S) ->
     #{K := #{identity := Identity, row := {RowState, RowGen}} = Slot} = Slots,
     PageGen =
         case Identity of
@@ -296,7 +311,7 @@ command(?CHRYSO_POOL_OP_COMMIT_IDENTITY, K, G, Body, _Now, #{slots := Slots} = S
         end,
     #{workload_ref := Ref} = chryso_abi_codec:pool_commit_body_from_binary(Body),
     if
-        RowState =/= stopped ->
+        RowState =/= stopped; not Taken ->
             {not_stopped, 0, 0, 0, S};
         G =< PageGen; G =< RowGen ->
             {stale, 0, 0, 0, S};
@@ -503,7 +518,7 @@ publish(K, #{slots := Slots} = S) ->
 %% Root publishes a new even sequence whenever a row changes, so a reader's
 %% newest-wins register never sees two different rows under one stamp.
 root_changed(#{seq := Seq} = S) ->
-    S#{seq := Seq + 2}.
+    S#{seq := Seq + 2, published := now(S)}.
 
 %% The slot's identity header as beam_server copies it into a snapshot: all
 %% zero before any want or commit, otherwise its fields and seal.
@@ -623,18 +638,18 @@ root_bytes(#{base := Base, slots := Slots, seq := Seq} = S) ->
     Children = maps:from_list([
         {Base + K, #{
             state => State,
-            lifetime => 0,
+            lifetime => L,
             budget => 0,
             last_restart => 0,
             slot_generation => G
         }}
-     || K := #{row := {State, G}} <- Slots, State =/= unset
+     || K := #{row := {State, G}, lifetime := L} <- Slots, State =/= unset
     ]),
     chryso_status_bytes:encode(#{
         root_generation => 1,
         beam_incarnation => 1,
         seq => Seq,
-        now => now(S),
+        now => maps:get(published, S),
         cntfrq => 1000000,
         children => Children
     }).

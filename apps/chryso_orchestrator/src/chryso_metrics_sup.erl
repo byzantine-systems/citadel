@@ -9,18 +9,25 @@ sampler that crashed on every tick stopped the pool it was measuring.
 - The outer supervisor (`start_link/1`) is the pool supervisor's last child,
   permanent. Its one child is `temporary`, so it never restarts anything,
   never spends an intensity and never exits because of the sampler.
-- That child is the inner supervisor (`start_retrying/1`), which restarts
-  the sampler up to 3 times in 60 s and then gives up and exits.
+- That child is the inner supervisor (`start_retrying/1`, registered as
+  `chryso_metrics_retrying`), which restarts the sampler up to 3 times in
+  60 s and then gives up and exits.
 
 A sampler that keeps crashing therefore ends up gone, with the pool
 untouched: a call to it is `noproc`, which a reader takes as no metric,
 never as zero. When an earlier child of the pool restarts, the outer
 supervisor restarts with the rest (`rest_for_one`) and starts both again,
 the sampler with an empty ring.
+
+The outer `init/1` first reaps an inner supervisor and a sampler that a
+killed incarnation left (`chryso_orphans`, S47): the sampler is named, so
+one still ending failed the restart, at the pool's cost.
 """.
 -behaviour(supervisor).
 
 -export([start_link/1, start_retrying/1, init/1]).
+
+-define(RETRYING, chryso_metrics_retrying).
 
 -doc "Start the outer supervisor with the sampler's validated `Config`.".
 -spec start_link(Config :: chryso_metrics:config()) -> supervisor:startlink_ret().
@@ -30,12 +37,13 @@ start_link(Config) ->
 -doc "Start the inner supervisor, which restarts the sampler a few times.".
 -spec start_retrying(Config :: chryso_metrics:config()) -> supervisor:startlink_ret().
 start_retrying(Config) ->
-    supervisor:start_link(?MODULE, {retrying, Config}).
+    supervisor:start_link({local, ?RETRYING}, ?MODULE, {retrying, Config}).
 
 -doc false.
 -spec init({outer | retrying, chryso_metrics:config()}) ->
     {ok, {supervisor:sup_flags(), [supervisor:child_spec()]}}.
 init({outer, Config}) ->
+    ok = chryso_orphans:reap([?RETRYING, chryso_metrics]),
     %% The intensity is never spent, since the one child is `temporary`. Were
     %% that child ever made restartable, its first exit would stop this
     %% supervisor and be charged to the pool: the opposite of its purpose.

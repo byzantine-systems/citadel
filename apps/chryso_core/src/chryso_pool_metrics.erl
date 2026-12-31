@@ -21,7 +21,9 @@ A slot counts as ready only on the join (law M5, the lifecycle's L5): the
 fleet calls it ready, Root's row is live at the fleet's generation, and the
 worker's page is ready at that generation. A fleet-ready slot the snapshot
 contradicts counts as pending, so ready capacity is never overstated. The
-six counts of a class sum to its slots.
+six counts of a class sum to its slots. A slot the view leaves out is
+neither unassigned nor anything else, so its class's six counts are
+`unreadable`.
 
 Pool-wide (no class label), from the dispatcher: `offered`, `admitted`,
 `rejected` (by `reason`: rate, noslot, full, expired), `pending`,
@@ -47,7 +49,9 @@ Laws (`prop_pool_metrics`), each with the planted defect that breaks it:
   answered twice or never breaks it (an expiry counted twice; `retry`
   left out of the terminal answers)
 - M1 here: an unreadable input makes its samples `unreadable`, never zero
-  (a missing snapshot read as an empty pool)
+  (a missing snapshot read as an empty pool), and a slot with no view makes
+  its class's counts `unreadable` and no other's (an absent slot counted
+  unassigned)
 - M5 also: a slot's `start_to_ready` is its last start's time to ready,
   and `not_ready` while that start has not reached it (an older start's
   `ready_at` reported)
@@ -58,6 +62,15 @@ Laws (`prop_pool_metrics`), each with the planted defect that breaks it:
 -export([samples/2, samples/3]).
 -export_type([inputs/0]).
 
+-doc "What the samples read of one slot's view. `chryso_slot_life:view()` is one.".
+-type slot_view() :: #{
+    phase := chryso_slot_life:phase(),
+    gen := non_neg_integer(),
+    started_at := non_neg_integer(),
+    ready_at := none | non_neg_integer(),
+    atom() => term()
+}.
+
 -doc """
 What one sampler read saw: each slot's class, slot 0 first, and the
 snapshot, fleet view and dispatcher stats, each `unreadable` when the read
@@ -66,8 +79,9 @@ failed.
 -type inputs() :: #{
     classes := [non_neg_integer()],
     snapshot := map() | unreadable,
-    fleet := #{non_neg_integer() => map()} | unreadable,
-    dispatch := map() | unreadable
+    fleet := #{non_neg_integer() => slot_view()} | unreadable,
+    %% The core's stats, with whatever the dispatcher's shell adds to them.
+    dispatch := #{core := chryso_admit:tallies(), atom() => term()} | unreadable
 }.
 
 %% The default window: two of the sampler's default 1000 ms periods, so a
@@ -104,9 +118,7 @@ class_samples(Classes, #{snapshot := Snap, fleet := Fleet}, At) ->
         {ok, RootGen} ->
             Phases = [{class_of(K, Classes), phase(K, Snap, Fleet)} || K <- slots(Classes)],
             [
-                count(
-                    Phase, C, RootGen, At, length([x || {C1, P} <- Phases, C1 =:= C, P =:= Phase])
-                )
+                class_count(Phase, C, RootGen, At, [P || {C1, P} <- Phases, C1 =:= C])
              || C <- ClassIds, Phase <- ?PHASES
             ];
         unreadable ->
@@ -118,6 +130,14 @@ class_samples(Classes, #{snapshot := Snap, fleet := Fleet}, At) ->
 
 readable(#{fence := #{root_generation := G}}, Fleet) when is_map(Fleet) -> {ok, G};
 readable(_Snap, _Fleet) -> unreadable.
+
+%% One count of a class from its slots' phases. A slot with no view makes
+%% the class unreadable: absent is not unassigned.
+class_count(Phase, Class, Gen, At, Seen) ->
+    case lists:member(absent, Seen) of
+        true -> chryso_metric:invalid(count(Phase, Class, Gen, At, 0), unreadable);
+        false -> count(Phase, Class, Gen, At, length([x || P <- Seen, P =:= Phase]))
+    end.
 
 count(Phase, Class, Gen, {Now, W}, N) ->
     chryso_metric:new(metric_of(Phase), #{class => Class}, count, W, {Gen, Now}, N).
@@ -134,7 +154,8 @@ slots(Classes) -> lists:seq(0, length(Classes) - 1).
 
 class_of(K, Classes) -> lists:nth(K + 1, Classes).
 
-%% The slot's phase for the counts: the fleet's, but ready only on the join.
+%% The slot's phase for the counts: the fleet's, but ready only on the
+%% join, and `absent` when the view leaves the slot out.
 phase(K, Snap, Fleet) ->
     case maps:get(K, Fleet, #{}) of
         #{phase := ready, gen := G} ->
@@ -145,7 +166,7 @@ phase(K, Snap, Fleet) ->
         #{phase := P} ->
             group(P);
         #{} ->
-            unassigned
+            absent
     end.
 
 %% Every `chryso_slot_life:phase()` but ready, exactly: an unknown phase is

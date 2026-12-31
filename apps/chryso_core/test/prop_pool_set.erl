@@ -25,16 +25,29 @@ reads its crash record back.
   one already counted, changes nothing
 - **unreadable starts nothing**: a reading that cannot see the children
   plans no start
+- **wanted only**: a start goes out only for a slot the newest readable
+  reading wants, a reading with no word wants every slot, and one that
+  cannot say (`unknown`) wants none
+- **an unknown word**: from any reached state, the reading taken now with
+  its word unknown moves every slot as the same reading wanting every slot
+  does, less its starts, so hang reports and conditions still follow it
+- **vacated**: an absent slot a reading's list leaves out reads
+  `controller` false with reason `vacated`, holds back neither convergence
+  nor `ready/1`, and gets its start from the first reading that wants it
+- **a wake is for work**: the report names a time only while some absent
+  slot is wanted by the newest readable reading
 - **the degraded guard**: `degraded` is exactly "more than
   `degraded_percent` of the slots read hung"
 - **init** accepts exactly a valid layout and policy
 - **every outcome is reached**: a quarantine, a revival, an unsure start,
-  a stale crash, an unreadable reading, an adoption, and the degraded guard
-  on both sides of its threshold
+  a stale crash, an unreadable reading, an adoption, a slot left vacated, a
+  reading that cannot say who is wanted, and the degraded guard on both
+  sides of its threshold
 
 | Planted defect | Caught by |
 |---|---|
 | a start for a slot whose start is out | prop_exactly_one |
+| a slot that failed once never started again | prop_convergence (W73: survived all twelve laws while the filter read `element(1, absent)`) |
 | a lost start for a slot read absent kept absent, not unsure | prop_exactly_one |
 | an older reading moving slots | prop_reconciler:prop_observations_commute |
 | an unsure start repeated before a reading | prop_exactly_one |
@@ -50,6 +63,14 @@ reads its crash record back.
 | a report repeated on every input | prop_hang_reports |
 | a refused backoff policy accepted | prop_init_accepts_exactly_the_valid |
 | a repeated slot accepted | prop_init_accepts_exactly_the_valid |
+| a start for a slot the reading does not want | prop_wanted_only, prop_an_unknown_word_only_withholds_starts |
+| a word of `unknown` read as every slot | prop_wanted_only, prop_an_unknown_word_only_withholds_starts |
+| a word of `unknown` read as every slot vacated | prop_an_unknown_word_only_withholds_starts |
+| a vacated slot counted as not ready | prop_convergence |
+| a vacated slot read as only absent | prop_convergence, prop_a_vacated_slot_starts_when_wanted |
+| slots and the word moved by the newest reading of any kind (W74) | prop_reconciler:prop_observations_commute |
+| verdicts moved by an older reading | prop_reconciler:prop_observations_commute |
+| a hold kept for a slot nobody wants (W76) | prop_a_timed_wake_is_for_a_wanted_slot |
 | a percent above 100 accepted | prop_init_accepts_exactly_the_valid |
 """.
 -include_lib("proper/include/proper.hrl").
@@ -63,6 +84,10 @@ reads its crash record back.
     prop_quarantine_absorbs/0,
     prop_a_stale_crash_is_the_identity/0,
     prop_unreadable_starts_nothing/0,
+    prop_wanted_only/0,
+    prop_an_unknown_word_only_withholds_starts/0,
+    prop_a_vacated_slot_starts_when_wanted/0,
+    prop_a_timed_wake_is_for_a_wanted_slot/0,
     prop_the_degraded_guard/0,
     prop_hang_reports/0,
     prop_init_accepts_exactly_the_valid/0,
@@ -128,6 +153,12 @@ prop_exactly_one() ->
         end
     ).
 
+%% Matched by shape: a guard that fails in a comprehension's filter drops the element.
+allowed({start_child, _, _}) -> true;
+allowed({report_hung, _, _, _}) -> true;
+allowed({arm, _, _}) -> true;
+allowed(_) -> false.
+
 prop_never_stops() ->
     ?FORALL(
         {P, Actions},
@@ -138,9 +169,7 @@ prop_never_stops() ->
                 X
              || #{effects := E} <- Steps,
                 X <- E,
-                element(1, X) =/= start_child,
-                element(1, X) =/= report_hung,
-                element(1, X) =/= arm
+                not allowed(X)
             ],
             ?WHENFAIL(io:format("~p~n", [Other]), Other =:= [])
         end
@@ -155,7 +184,9 @@ prop_convergence() ->
         case_(),
         begin
             Steps = run(P, Actions),
-            {M, Env} = last(P, Steps),
+            {M, Env0} = last(P, Steps),
+            %% Settling reads who is wanted: the last word that was one.
+            Env = Env0#{wanted := said(maps:get(wanted, Env0))},
             {M1, Env1} = settle(M, Env, 6),
             {Reading, _} = observation_of(Env1),
             {_, E, _} = chryso_reconciler:step(chryso_pool_set, Reading, M1),
@@ -166,16 +197,41 @@ prop_convergence() ->
             ],
             Stuck = [
                 S
-             || {_, State, Phase} = S <- States,
-                element(1, State) =/= running,
-                Phase =/= quarantined
+             || {K, State, Phase} = S <- States,
+                not running(State),
+                Phase =/= quarantined,
+                wanted(K, Env)
             ],
+            Vacated = [K || {K, absent, _} <- States, not wanted(K, Env)],
+            Reasons = [controller(K, M1) || K <- Vacated],
+            Held = [K || {K, State, quarantined} <- States, not running(State)],
             ?WHENFAIL(
-                io:format("stuck ~p effects ~p~n", [Stuck, E]),
-                Stuck =:= [] andalso [x || {start_child, _, _} <- E] =:= []
+                io:format("stuck ~p effects ~p vacated ~p~n", [Stuck, E, Reasons]),
+                collect(
+                    {vacated, Vacated =/= []},
+                    Stuck =:= [] andalso [x || {start_child, _, _} <- E] =:= [] andalso
+                        Reasons =:= [{false, vacated} || _ <- Vacated] andalso
+                        chryso_pool_set:ready(M1) =:= ([K || K <- Held, wanted(K, Env)] =:= [])
+                )
             )
         end
     ).
+
+%% `absent` is an atom: `element/2` on it fails a comprehension's filter silently.
+running({running, _}) -> true;
+running(_) -> false.
+
+said(unknown) -> all;
+said(Wanted) -> Wanted.
+
+wanted(_K, #{wanted := all}) -> true;
+wanted(_K, #{wanted := unknown}) -> false;
+wanted(K, #{wanted := Wanted}) -> lists:member(K, Wanted).
+
+controller(K, M) ->
+    #{conditions := #{K := Conds}} = chryso_pool_set:report(M),
+    #{status := Status, reason := Reason} = chryso_cond:get(controller, Conds),
+    {Status, Reason}.
 
 settle(M, Env, 0) ->
     feed(M, Env, [{answer, ok} || _ <- maps:get(pending, Env)]);
@@ -422,6 +478,138 @@ prop_unreadable_starts_nothing() ->
         end
     ).
 
+%% The newest readable reading's word decides who may be started, and a
+%% word of `unknown` wants nobody.
+prop_wanted_only() ->
+    ?FORALL(
+        {P, Actions},
+        case_(),
+        begin
+            Steps = run(P, Actions),
+            {_, Wrong} = lists:foldl(
+                fun(#{input := In, effects := E}, {Word, Bad}) ->
+                    Word1 = word(In, Word),
+                    Unasked = [
+                        {K, Word1}
+                     || {start_child, K, _} <- E, not wanted(K, #{wanted => Word1})
+                    ],
+                    {Word1, Bad ++ Unasked}
+                end,
+                {all, []},
+                Steps
+            ),
+            Words = lists:usort([
+                case W of
+                    unknown -> unknown;
+                    _ -> listed
+                end
+             || #{input := {observed, #{children := Cs, wanted := W}}} <- Steps, is_list(Cs)
+            ]),
+            ?WHENFAIL(
+                io:format("unasked ~p~n", [Wrong]),
+                collect({words, Words}, Wrong =:= [])
+            )
+        end
+    ).
+
+%% The word in force after an input: the newest readable reading's.
+word({observed, #{children := Cs} = R}, _Word) when is_list(Cs) -> maps:get(wanted, R, all);
+word(_Input, Word) -> Word.
+
+%% The report names a time only while an absent slot is wanted: a hold for a
+%% slot nobody wants would fire with nothing to start.
+prop_a_timed_wake_is_for_a_wanted_slot() ->
+    ?FORALL(
+        {P, Actions},
+        case_(),
+        begin
+            {_, Idle, Timed} = lists:foldl(
+                fun(#{input := In, after_model := M}, {Word, Bad, Seen}) ->
+                    Word1 = word(In, Word),
+                    #{wake := Wake} = chryso_pool_set:report(M),
+                    Due = [
+                        K
+                     || K <- maps:get(slots, P),
+                        chryso_pool_set:slot(K, M) =:= absent,
+                        wanted(K, #{wanted => Word1})
+                    ],
+                    case chryso_wake:next(Wake) of
+                        none -> {Word1, Bad, Seen};
+                        T when Due =:= [] -> {Word1, [{T, Word1} | Bad], true};
+                        _ -> {Word1, Bad, true}
+                    end
+                end,
+                {all, [], false},
+                run(P, Actions)
+            ),
+            ?WHENFAIL(
+                io:format("{time, word} ~p~n", [Idle]),
+                collect({a_timed_wake, Timed}, Idle =:= [])
+            )
+        end
+    ).
+
+%% Whatever came before, the reading taken now with its word unknown moves
+%% every slot as the same reading with every slot wanted does, less its starts.
+prop_an_unknown_word_only_withholds_starts() ->
+    ?FORALL(
+        {P, Actions},
+        case_(),
+        begin
+            {M, Env} = last(P, run(P, Actions)),
+            {{observed, R}, _} = observation_of(Env#{wanted := all}),
+            Step = fun(Reading) ->
+                {_, E, M1} = chryso_reconciler:step(chryso_pool_set, {observed, Reading}, M),
+                Starts = [K || {start_child, K, _} <- E],
+                {Starts, #{
+                    slots => #{K => chryso_pool_set:slot(K, M1) || K <- maps:get(slots, P)},
+                    conds => #{K => controller(K, M1) || K <- maps:get(slots, P)},
+                    hung => [{K, G} || {report_hung, K, _, G} <- E]
+                }}
+            end,
+            {Known, Seen} = Step(R),
+            {Blind, After} = Step(R#{wanted => unknown}),
+            %% The slots the known reading started are set aside: here they stay absent.
+            Less = fun(#{slots := S, conds := C} = O) ->
+                O#{slots := maps:without(Known, S), conds := maps:without(Known, C)}
+            end,
+            Withheld = maps:with(Known, maps:get(slots, After)),
+            ?WHENFAIL(
+                io:format("started ~p~nwant ~p~ngot  ~p~n", [Blind, Less(Seen), Less(After)]),
+                collect(
+                    {a_start_withheld, Known =/= []},
+                    Blind =:= [] andalso Less(After) =:= Less(Seen) andalso
+                        Withheld =:= #{K => absent || K <- Known}
+                )
+            )
+        end
+    ).
+
+%% A slot left vacated gets its start from the first reading that wants it,
+%% and none before.
+prop_a_vacated_slot_starts_when_wanted() ->
+    ?FORALL(
+        {P, N, Reads},
+        {params(), nat(), range(1, 3)},
+        begin
+            #{slots := Slots} = P,
+            K = lists:nth(1 + N rem length(Slots), Slots),
+            {ok, M0} = chryso_pool_set:init(P),
+            Env0 = (env0(P))#{wanted := Slots -- [K]},
+            {M1, Env1} = feed(M0, Env0, lists:duplicate(Reads, observe) ++ [{tick, 1}]),
+            Quiet = [Ref || {J, Ref} <- maps:get(pending, Env1), J =:= K],
+            {M2, Env2} = feed(M1, Env1#{wanted := Slots}, [observe]),
+            Asked = [Ref || {J, Ref} <- maps:get(pending, Env2), J =:= K],
+            ?WHENFAIL(
+                io:format("~p ~p ~p~n", [Quiet, controller(K, M1), Asked]),
+                Quiet =:= [] andalso controller(K, M1) =:= {false, vacated} andalso
+                    chryso_pool_set:slot(K, M1) =:= absent andalso
+                    length(Asked) =:= 1 andalso
+                    element(1, chryso_pool_set:slot(K, M2)) =:= starting
+            )
+        end
+    ).
+
 prop_the_degraded_guard() ->
     ?FORALL(
         {P, Actions},
@@ -523,6 +711,8 @@ prop_every_outcome_is_reached() ->
                 stale_crash,
                 unreadable,
                 adopted,
+                vacated,
+                unknown_wanted,
                 degraded,
                 not_degraded,
                 reported
@@ -556,6 +746,8 @@ outcomes(P, Steps) ->
                 {K, _} <- Cs,
                 chryso_pool_set:slot(K, B) =:= absent
             ] ++
+            [vacated || K <- maps:get(slots, P), controller(K, M) =:= {false, vacated}] ++
+            [unknown_wanted || {observed, #{wanted := unknown}} <- [In]] ++
             [degraded || pool_status(M) =:= true] ++
             [not_degraded || pool_status(M) =:= false] ++
             [reported || {report_hung, _, _, _} <- E]
@@ -589,6 +781,8 @@ fixed() ->
         {P, [observe, {answer, lost_up}, observe, {stale_crash, 0}]},
         %% An orphan adopted by the first reading.
         {P, [{orphan, 2}, observe]},
+        %% Who is wanted unknown at a reading, then known again.
+        {P, Up ++ [{crash, 0}, {want, unknown}, observe, {want, {but, 0}}, observe]},
         %% Two of five hung (degraded at 20%), then one.
         {P, Up ++ [{verdict, 0, hung}, {verdict, 1, hung}, observe, {verdict, 1, healthy}, observe]}
     ].
@@ -658,6 +852,7 @@ actions(_P) ->
                         oneof([{revive, nat()}, {recover, oneof([readable, unreadable])}])
                     },
                     {1, {orphan, nat()}},
+                    {2, {want, oneof([all, unknown, {but, nat()}, {only, nat()}])}},
                     {1, {late, oneof([ok, fail, lost]), nat()}}
                 ])
             )
@@ -674,6 +869,8 @@ env0(P) ->
         live => #{},
         record => #{},
         last_inc => #{},
+        %% What the keeper will say of who needs a controller.
+        wanted => all,
         reads => 0
     }.
 
@@ -684,18 +881,29 @@ pick(N, #{slots := Slots}) ->
 observation_of(#{children := C, live := Live, reads := R} = Env) ->
     Hung = #{K => generation(K) || K := hung <- Live},
     Children = lists:sort(maps:to_list(C)),
-    {{observed, #{read => R + 1, children => Children, live => Live, hung => Hung}}, Env#{
-        reads := R + 1
-    }}.
+    Reading = #{read => R + 1, children => Children, live => Live, hung => Hung},
+    %% With every slot wanted the reading says nothing, as before there was a word.
+    Word =
+        case maps:get(wanted, Env) of
+            all -> Reading;
+            Wanted -> Reading#{wanted => Wanted}
+        end,
+    {{observed, Word}, Env#{reads := R + 1}}.
 
 %% A reading for the generic laws, drawn from `Pick`.
 observation(Pick, Slots) ->
     Children = [{K, 1 + (Pick + K) rem 3} || K <- Slots, (Pick + K) rem 2 =:= 0],
-    #{
+    Reading = #{
         read => 1 + Pick,
         children => Children,
         live => #{K => lists:nth(1 + (Pick + K) rem 3, [healthy, hung, unknown]) || K <- Slots}
-    }.
+    },
+    case Pick rem 5 of
+        0 -> Reading#{wanted => [K || K <- Slots, (Pick + K) rem 3 =/= 0]};
+        1 -> Reading#{wanted => unknown};
+        2 -> Reading#{children := unreadable};
+        _ -> Reading
+    end.
 
 resolve({tick, Dt}, _M, #{now := Now} = Env) ->
     {{tick, Now + Dt}, Env#{now := Now + Dt}};
@@ -769,6 +977,14 @@ resolve({old_crash, N, Ago}, M, #{now := Now} = Env) ->
         {{crashed, K, I, _}, Env1} -> {{crashed, K, I, max(0, Now - Ago)}, Env1};
         Other -> Other
     end;
+resolve({want, Word}, _M, #{now := Now, slots := Slots} = Env) ->
+    Wanted =
+        case Word of
+            {but, N} -> Slots -- [pick(N, Env)];
+            {only, N} -> [pick(N, Env)];
+            _ -> Word
+        end,
+    {{tick, Now}, Env#{wanted := Wanted}};
 resolve({revive, N}, _M, Env) ->
     {{revive, pick(N, Env)}, Env};
 resolve({recover, readable}, _M, #{record := R} = Env) ->

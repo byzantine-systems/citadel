@@ -25,6 +25,9 @@ Every law is checked after every step:
 | one command out per slot | a second publish before the first is answered | prop_dispatch_laws (one_out) |
 | never published after its deadline | the deadline check before publishing dropped | prop_dispatch_laws (deadline) |
 | replay | an effect computed from state outside the input (a counter in the process dictionary) | prop_dispatch_laws (replay) |
+| caller ids stay below the DRAIN ids | the id bound dropped from the submit | prop_a_caller_id_is_below_the_drain_ids |
+| caller ids start at 1 | the lower bound dropped from the submit | prop_a_caller_id_is_below_the_drain_ids |
+| a route carries its journal head | the head dropped when the ledger is made | prop_a_route_carries_its_journal_head |
 | G1 gate | the ledger fact left out of the gate | prop_dispatch_laws (g4) |
 | G1 gate | drained reported on the fence alone | prop_dispatch_laws (g1) |
 | G3 fence | work published after the DRAIN | prop_dispatch_laws (g3) |
@@ -34,6 +37,9 @@ Every law is checked after every step:
 | F2 terminality | a lost publish answered `{retry, moved}` (`pin_lost/1` skipped) | prop_dispatch_laws (f2) |
 | F2 every answer | a settle that leaves a request of the slot waiting | prop_dispatch_laws (f2) |
 | F3 old effects inert | the generation not compared on a window | prop_an_old_page_answers_nothing |
+| a drain spares the request whose publish is out | every queued request expired by the drain | prop_a_drain_spares_the_out_request |
+| a completion lands its publish | the completion refused as not in flight | prop_a_completion_lands_its_publish |
+| a late drain changes nothing | a ledger made at the drain's generation | prop_a_late_drain_changes_nothing |
 
 A fault stops a slot's worker, whose last ack is then final, and tells the
 core to settle the slot; the core's `settle_read` is answered with that
@@ -46,6 +52,12 @@ each effect kind occurs across the generated histories.
 -include_lib("proper/include/proper.hrl").
 
 -export([prop_dispatch_laws/0, prop_every_answer_is_reached/0, prop_an_old_page_answers_nothing/0]).
+-export([prop_a_drain_spares_the_out_request/0, prop_a_completion_lands_its_publish/0]).
+-export([
+    prop_a_late_drain_changes_nothing/0,
+    prop_a_caller_id_is_below_the_drain_ids/0,
+    prop_a_route_carries_its_journal_head/0
+]).
 %% The simulated pool, for laws over dispatcher histories elsewhere
 %% (`prop_pool_metrics` M6): `run/2`'s world keeps every step's model,
 %% newest first, under `models`.
@@ -636,6 +648,12 @@ d3(Input, Effects, Before, #{slots := Slots}) ->
                                 {false, {drain, K, _}} -> draining;
                                 {false, {abandon, K, _}} -> draining;
                                 {false, {settle_window, K, _, _}} -> moved;
+                                %% A draining slot settles a queued request
+                                %% once nothing is out, on whatever input
+                                %% cleared it.
+                                {false, {deadline, Id, _}} -> Cause0;
+                                {false, {cancel, Id}} -> Cause0;
+                                {false, _} when Cause0 =:= none -> drain_cause(K, Before);
                                 _ -> Cause0
                             end,
                         case Rs of
@@ -652,6 +670,13 @@ d3(Input, Effects, Before, #{slots := Slots}) ->
         end,
         Effects
     ).
+
+drain_cause(K, #{slots := Slots}) ->
+    case Slots of
+        #{K := #{drain := none}} -> none;
+        #{K := #{drain := _}} -> draining;
+        #{} -> none
+    end.
 
 expected({completed, ok, R}, _) -> {answer, {ok, R}};
 expected({completed, S, R}, _) -> {answer, {failed, S, R}};
@@ -920,6 +945,103 @@ prop_an_old_page_answers_nothing() ->
         end
     ).
 
+%% Found by replaying the Quint spec of the request path (`prop_pool_quint`).
+%% A drain that arrives while a publish is out leaves that request alone: if
+%% the publish landed the worker runs it, so it is never told to retry, and if
+%% it did not land it is answered `{retry, draining}` once the answer says so.
+prop_a_drain_spares_the_out_request() ->
+    ?FORALL(
+        {G, Landed},
+        {range(1, 3), boolean()},
+        begin
+            M1 = submitted_to(G),
+            {Drain, M2} = chryso_dispatch_core:step({drain, 0, G}, M1),
+            Answer =
+                if
+                    Landed -> {ok, 1};
+                    true -> {full, 0}
+                end,
+            {After, _} = chryso_dispatch_core:step({published, 0, G, 1, Answer}, M2),
+            Replies = [A || {reply, 1, A} <- Drain ++ After],
+            ?WHENFAIL(
+                io:format("drain ~p~nafter ~p~n", [Drain, After]),
+                [x || {reply, 1, _} <- Drain] =:= [] andalso
+                    case Landed of
+                        true -> Replies =:= [];
+                        false -> Replies =:= [{retry, draining}]
+                    end
+            )
+        end
+    ).
+
+%% A completion for the request whose publish reply was lost proves the
+%% publish landed, so the result answers the request rather than being
+%% dropped while the probe is out.
+prop_a_completion_lands_its_publish() ->
+    ?FORALL(
+        {G, Payload},
+        {range(1, 3), binary(4)},
+        begin
+            M1 = submitted_to(G),
+            {_, M2} = chryso_dispatch_core:step({published, 0, G, 1, lost}, M1),
+            Window =
+                {window, 0, #{
+                    window => #{
+                        generation => G,
+                        head => 1,
+                        entries => [
+                            {1, #{request_id => 1, kind => work, status => ok, payload => Payload}}
+                        ]
+                    },
+                    request_ack => 1,
+                    worker_generation => G
+                }},
+            {Read, _} = chryso_dispatch_core:step(Window, M2),
+            ?WHENFAIL(
+                io:format("window ~p~n", [Read]),
+                [A || {reply, 1, A} <- Read] =:= [{ok, Payload}]
+            )
+        end
+    ).
+
+%% A drain for a generation the routes have left behind, before any work
+%% landed on the slot, does nothing: the next request is still published
+%% there at the route's generation. The drain at the route's own generation
+%% does close the slot, so the case is live.
+prop_a_late_drain_changes_nothing() ->
+    ?FORALL(
+        G,
+        range(2, 4),
+        begin
+            Config = #{slot_max => 13, keep => 8, burst => 64, window => 1000},
+            M0 = chryso_dispatch_core:new(Config, 1000),
+            Route = [#{slot => 0, class => 0, generation => G}],
+            {_, M1} = chryso_dispatch_core:step({routes, Route}, M0),
+            Submit = {submit, 1, 0, #{workload => 1, payload => <<1>>}, 100000, 1000},
+            {Late, M2} = chryso_dispatch_core:step({drain, 0, G - 1}, M1),
+            {After, _} = chryso_dispatch_core:step(Submit, M2),
+            {_, M3} = chryso_dispatch_core:step({drain, 0, G}, M1),
+            {Closed, _} = chryso_dispatch_core:step(Submit, M3),
+            ?WHENFAIL(
+                io:format("late ~p~nafter ~p~nclosed ~p~n", [Late, After, Closed]),
+                Late =:= [] andalso
+                    [x || {publish, 0, Gen, #{id := 1}} <- After, Gen =:= G] =:= [x] andalso
+                    [x || {publish, 0, _, #{id := 1}} <- Closed] =:= []
+            )
+        end
+    ).
+
+%% One request routed to slot 0 at G, its publish out.
+submitted_to(G) ->
+    Config = #{slot_max => 13, keep => 8, burst => 64, window => 1000},
+    M0 = chryso_dispatch_core:new(Config, 1000),
+    {_, M1} = chryso_dispatch_core:step({routes, [#{slot => 0, class => 0, generation => G}]}, M0),
+    {Effects, M2} = chryso_dispatch_core:step(
+        {submit, 1, 0, #{workload => 1, payload => <<1>>}, 100000, 1000}, M1
+    ),
+    [_] = [x || {publish, 0, _, #{id := 1}} <- Effects],
+    M2.
+
 -define(WANTED, [
     {reply, ok},
     {reply, failed},
@@ -976,3 +1098,80 @@ norm_keys(Seen) ->
 reduce({reply, ok, _}) -> {reply, ok};
 reduce({reply, failed, _}) -> {reply, failed};
 reduce(K) -> K.
+
+%% A slot routed with head H starts there: a publish whose reply was lost is
+%% placed by a probe that reads H + 1, and withdrawn by one that reads H.
+prop_a_route_carries_its_journal_head() ->
+    ?FORALL(
+        {H, G, Landed},
+        {oneof([0, 1, range(0, 1000)]), range(1, 5), boolean()},
+        begin
+            Core = chryso_dispatch_core:new(
+                #{slot_max => 13, keep => 8, burst => 64, window => 1000}, 0
+            ),
+            Route = #{slot => 0, class => 0, generation => G, head => H},
+            Steps = [
+                {routes, [Route]},
+                {submit, 1, 0, #{workload => 1, payload => <<>>}, 1000, 0},
+                {published, 0, G, 1, lost},
+                {probed, 0, G, {ok, H + length([x || Landed])}}
+            ],
+            {Effects, M} = lists:foldl(
+                fun(Input, {Acc, M0}) ->
+                    {E, M1} = chryso_dispatch_core:step(Input, M0),
+                    {Acc ++ E, M1}
+                end,
+                {[], Core},
+                Steps
+            ),
+            #{slots := #{0 := #{head := Head, out := Out, ledger := Ledger}}} =
+                chryso_dispatch_core:view(M),
+            Publishes = length([x || {publish, 0, _, #{id := 1}} <- Effects]),
+            ?WHENFAIL(
+                io:format("head ~0p out ~0p ledger ~0p~neffects ~0p~n", [Head, Out, Ledger, Effects]),
+                case Landed of
+                    true -> Head =:= H + 1 andalso Out =:= none andalso Publishes =:= 1;
+                    false -> Head =:= H andalso Publishes =:= 2
+                end
+            )
+        end
+    ).
+
+%% A DRAIN entry's id is `2^63 + (K bsl 40) + G`, so a submit under an id
+%% from 2^63 up is refused as a caller bug, as is one below 1, and every id
+%% between is taken, the last included.
+prop_a_caller_id_is_below_the_drain_ids() ->
+    ?FORALL(
+        {Over, Under, Low},
+        {
+            oneof([0, 1, range(0, 1 bsl 44)]),
+            oneof([1, 2, (1 bsl 63) - 1, range(1, (1 bsl 63) - 1)]),
+            oneof([0, -1, ?LET(N, range(0, 1 bsl 70), -N)])
+        },
+        begin
+            Core = chryso_dispatch_core:new(
+                #{slot_max => 13, keep => 8, burst => 64, window => 1000}, 0
+            ),
+            Submit = fun(Id) ->
+                raises:outcome(fun() ->
+                    element(
+                        1,
+                        chryso_dispatch_core:step(
+                            {submit, Id, 0, #{workload => 1, payload => <<>>}, 1000, 0}, Core
+                        )
+                    )
+                end)
+            end,
+            Taken = (1 bsl 63) - Under,
+            Seen = [Submit((1 bsl 63) + Over), Submit(Low), Submit(Taken)],
+            ?WHENFAIL(
+                io:format("ids ~p~noutcomes ~p~n", [[(1 bsl 63) + Over, Low, Taken], Seen]),
+                Seen =:=
+                    [
+                        {raised, function_clause},
+                        {raised, function_clause},
+                        {returned, [{reply, Taken, {rejected, noslot}}]}
+                    ]
+            )
+        end
+    ).

@@ -156,7 +156,7 @@ unreadable_files_read_unknown_and_torn(_) ->
     Torn = request(chryso_pool_port:read_request(0)),
     [
         ?_assertMatch(
-            #{root := unknown, root_stamp := {0, 0, 0}, worker := dormant, seq := 0, now := 0},
+            #{root := unknown, root_stamp := {0, 0, 0}, worker := dormant, seq := 0},
             Dormant
         ),
         ?_assertMatch(#{worker := torn}, Torn)

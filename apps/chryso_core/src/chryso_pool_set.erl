@@ -9,7 +9,7 @@ hangs is reported to the slot lifecycle, which stops it.
 
 | Input | Meaning |
 |---|---|
-| `{observed, #{read, children := Children \| unreadable, live := Verdicts}}` | a reading numbered by the engine: the slot supervisor's children as `[{Slot, Incarnation}]`, each slot's liveness verdict, and the generation each hung slot runs |
+| `{observed, #{read, children := Children \| unreadable, live := Verdicts}}` | a reading numbered by the engine: the slot supervisor's children as `[{Slot, Incarnation}]`, each slot's liveness verdict, the generation each hung slot runs, and under `wanted` the slots that need a controller (every slot when left out, none while `unknown`) |
 | `{started, Slot, Ref, Incarnation}` | a start this model asked for came up |
 | `{start_failed, Slot, Ref, Why}` | it was refused: one failure for the slot's backoff |
 | `{deadline, Slot, Ref}` | no answer in time: the outcome is unknown until the next readable observation |
@@ -22,21 +22,22 @@ Each slot is `absent`, `{starting, Ref}`, `{unsure, Ref}` or
 `{running, Incarnation}`, and a start stays out until it is answered or
 times out, even when a reading finds the slot's controller first: a slot
 never has two starts out. A start is planned only for an absent slot that
-is neither held by its backoff nor quarantined, and only while the children
-are readable: nothing is started blind, and a start whose outcome is
+is wanted and neither held by its backoff nor quarantined, and only while
+the children are readable: nothing is started blind, and a start whose outcome is
 unknown is never repeated before the children were read again. A crash of
 an older incarnation, or one already counted, changes nothing. Crash times
 that cannot be read back count as every slot's budget spent.
 
 Conditions: per slot, `controller` (true while running, unknown while a
-start is out or the children are unreadable, false with reason `absent`,
-`backing_off`, `quarantined`); for the pool, `degraded`, true when more
+start is out or the children are unreadable, false with reason `vacated`
+for a slot the reading's list leaves out, else `absent`, `backing_off`, `quarantined`); for
+the pool, `degraded`, true when more
 than `degraded_percent` of the slots read hung. `repair_allowed/1` is its
 negation: when many slots hang at once the cause is likely shared, and
 restarting them would not help, so a hung slot is reported only while it holds.
 Each readable reading reports each hung slot it shows once, so a lost report is
 made again from the next.
-`ready/1` holds when every slot runs.
+`ready/1` holds when every slot runs or is vacated.
 
 | Phase | observed, tick, crashed, revive, recovered | started, start_failed, deadline |
 |---|---|---|
@@ -59,7 +60,8 @@ made again from the next.
         read := pos_integer(),
         children := [{non_neg_integer(), non_neg_integer()}] | unreadable,
         live := #{non_neg_integer() => atom()},
-        hung => #{non_neg_integer() => pos_integer()}
+        hung => #{non_neg_integer() => pos_integer()},
+        wanted => [non_neg_integer()] | unknown
     }}
     | {started, non_neg_integer(), pos_integer(), non_neg_integer()}
     | {start_failed, non_neg_integer(), pos_integer(), atom()}
@@ -94,8 +96,11 @@ perform, and its deadline.
     %% shows meanwhile: a slot never has two.
     out := #{non_neg_integer() => pos_integer()},
     readable := boolean(),
+    %% The slots the newest readable reading says need a controller.
+    wanted := all | unknown | [non_neg_integer()],
     %% The newest reading's number: an older reading moves no slot.
     last_read := non_neg_integer(),
+    last_known := non_neg_integer(),
     live := #{non_neg_integer() => atom()},
     %% The hung slots of the last readable reading, until they are reported.
     hung := #{non_neg_integer() => pos_integer()},
@@ -123,7 +128,9 @@ init(#{slots := Slots, backoff := Policy, start_deadline_ms := D, degraded_perce
             backoff => Backoff,
             out => #{},
             readable => false,
+            wanted => all,
             last_read => 0,
+            last_known => 0,
             live => #{},
             hung => #{},
             next_ref => 1,
@@ -149,20 +156,23 @@ first_bad(Slots, D, _Pct) ->
 
 -doc """
 Absorb a reading of the children and the verdicts, numbered by the engine.
-The newest reading decides: a readable one moves every slot to what it
-shows (running at the incarnation found, or absent), an unreadable one
-changes no slot, and an older one changes no slot either. Every readable
-reading still teaches the incarnations it saw, which only grow, so any order
-of a set of readings gives one model.
+Two joins by read number, so any order of a set of readings gives one model.
+The newest reading of any kind decides readability, the verdicts and the hang
+reports. The newest that shows the children decides the slots (running at
+the incarnation found, or absent) and who is wanted. Every reading that shows
+the children teaches their incarnations, which only grow. A reading that
+cannot say which slots are wanted wants none: no slot is started on a guess.
 """.
 -spec observe(Observation :: map(), Model :: model()) -> model().
-observe(#{read := N, children := Children}, #{last_read := Last} = M) when N < Last ->
-    learn(Children, M);
-observe(#{read := N, children := unreadable, live := Live}, M) ->
-    M#{readable := false, live := Live, hung := #{}, last_read := N};
-observe(#{read := N, children := Children, live := Live} = Reading, M) ->
+observe(#{read := N, children := Children} = Reading, M) ->
+    newest(N, Reading, known(N, Reading, learn(Children, M))).
+
+%% Slots and the word follow the newest reading that shows the children.
+-spec known(non_neg_integer(), map(), model()) -> model().
+known(N, #{children := Children} = Reading, #{last_known := Known} = M) when
+    is_list(Children), N >= Known
+->
     #{slots := Slots, out := Out} = M,
-    Hung = maps:with(maps:keys(Slots), maps:get(hung, Reading, #{})),
     Found = maps:from_list(Children),
     Slots1 = maps:map(
         fun(K, _State) ->
@@ -174,9 +184,24 @@ observe(#{read := N, children := Children, live := Live} = Reading, M) ->
         end,
         Slots
     ),
-    (learn(Children, M))#{
-        slots := Slots1, readable := true, live := Live, hung := Hung, last_read := N
-    }.
+    M#{slots := Slots1, wanted := maps:get(wanted, Reading, all), last_known := N};
+known(_N, _Reading, M) ->
+    M.
+
+%% Readability, verdicts and hang reports follow the newest reading of any kind.
+-spec newest(non_neg_integer(), map(), model()) -> model().
+newest(N, #{children := Children, live := Live} = Reading, #{last_read := Last} = M) when
+    N >= Last
+->
+    Readable = is_list(Children),
+    Hung =
+        case Readable of
+            true -> maps:with(maps:keys(maps:get(slots, M)), maps:get(hung, Reading, #{}));
+            false -> #{}
+        end,
+    M#{readable := Readable, live := Live, hung := Hung, last_read := N};
+newest(_N, _Reading, M) ->
+    M.
 
 %% The incarnations a readable reading saw.
 -spec learn([{non_neg_integer(), non_neg_integer()}] | unreadable, model()) -> model().
@@ -279,7 +304,8 @@ plan(#{slots := Slots, backoff := B, now := Now} = M) ->
     {Effects, M1} = lists:foldl(
         fun(K, {Acc, #{next_ref := Ref, slots := S} = Mi}) ->
             Out = maps:get(out, Mi),
-            case maps:get(K, S) =:= absent andalso not is_map_key(K, Out) andalso free(K, Now, B) of
+            Due = maps:get(K, S) =:= absent andalso not is_map_key(K, Out) andalso wanted(K, Mi),
+            case Due andalso free(K, Now, B) of
                 true ->
                     {[[{start_child, K, Ref}, {arm, Ref, Now + D}] | Acc], Mi#{
                         slots := S#{K := {starting, Ref}},
@@ -308,6 +334,16 @@ reports(#{hung := Hung, last_read := N, now := Now, params := #{start_deadline_m
             []
     end.
 
+%% Whether the newest readable reading says the slot needs a controller.
+-spec wanted(non_neg_integer(), model()) -> boolean().
+wanted(_K, #{wanted := all}) -> true;
+wanted(_K, #{wanted := unknown}) -> false;
+wanted(K, #{wanted := Wanted}) -> lists:member(K, Wanted).
+
+%% Left without a controller on purpose: the reading names who is wanted, and not this slot.
+-spec vacated(non_neg_integer(), model()) -> boolean().
+vacated(K, #{wanted := Wanted}) -> is_list(Wanted) andalso not lists:member(K, Wanted).
+
 %% Free to start: neither quarantined nor held back.
 -spec free(non_neg_integer(), non_neg_integer(), chryso_backoff:backoff()) -> boolean().
 free(K, Now, B) ->
@@ -322,7 +358,11 @@ publish(#{slots := Slots, now := Now, conds := Conds, backoff := B, readable := 
     end,
     Conds1 = maps:fold(
         fun(K, State, Acc) ->
-            {Status, Reason} = controller(K, State, Readable, Now, B),
+            {Status, Reason} =
+                case State =:= absent andalso Readable andalso vacated(K, M) of
+                    true -> {false, vacated};
+                    false -> controller(K, State, Readable, Now, B)
+                end,
             Set(K, controller, Status, Reason, Acc)
         end,
         Conds,
@@ -374,27 +414,29 @@ report(#{conds := Conds} = M) ->
 %% Wait while a start is out or unsure; otherwise retry at the earliest
 %% backoff an absent slot waits out.
 -spec wake(model()) -> chryso_wake:wake().
-wake(#{slots := Slots, backoff := B, now := Now, out := Starts}) ->
+wake(#{slots := Slots, backoff := B, now := Now, out := Starts} = M) ->
     Out =
         [chryso_wake:wait() || map_size(Starts) > 0] ++
             [chryso_wake:wait() || _ := {unsure, _} <- Slots],
     Holds = [
         chryso_wake:at(chryso_backoff:next_at(K, B), retry)
      || K := absent <- Slots,
+        wanted(K, M),
         chryso_backoff:phase(K, B) =/= quarantined,
         chryso_backoff:held(K, Now, B)
     ],
     chryso_wake:all(Out ++ Holds).
 
--doc "Whether every slot's controller runs.".
+-doc "Whether every slot's controller runs, those vacated aside.".
 -spec ready(Model :: model()) -> boolean().
-ready(#{slots := Slots}) ->
+ready(#{slots := Slots} = M) ->
     lists:all(
         fun
-            ({running, _}) -> true;
+            ({_K, {running, _}}) -> true;
+            ({K, absent}) -> vacated(K, M);
             (_) -> false
         end,
-        maps:values(Slots)
+        maps:to_list(Slots)
     ).
 
 -doc "`in_flight` while a start is out or its outcome unknown.".

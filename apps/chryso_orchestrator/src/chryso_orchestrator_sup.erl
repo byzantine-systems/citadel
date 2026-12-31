@@ -3,8 +3,9 @@
 The top of the tree, `one_for_one` over two independent halves:
 
 1. `chryso_driver_sup`: Root's port and the driver controllers.
-2. `chryso_pool_sup`, only when a pool is configured: the pool's port, its
-   slot controllers, their keeper and the operator.
+2. `chryso_pool_sup`, only when a pool is configured: the pool's port,
+   its slot trees, then the fleet, dispatcher, keeper, operator and
+   sampler.
 
 The halves share no process and no device handle, so a crash one half
 absorbs never restarts the other. Each half has its own restart intensity.
@@ -39,6 +40,7 @@ init({Device, Config, Pool}) ->
     Drivers = #{
         id => chryso_driver_sup,
         start => {chryso_driver_sup, start_link, [Device, Config]},
+        restart => permanent,
         type => supervisor,
         shutdown => infinity
     },
@@ -51,6 +53,7 @@ init({Device, Config, Pool}) ->
                     #{
                         id => chryso_pool_sup,
                         start => {chryso_pool_sup, start_link, [Pool]},
+                        restart => permanent,
                         type => supervisor,
                         shutdown => infinity
                     }

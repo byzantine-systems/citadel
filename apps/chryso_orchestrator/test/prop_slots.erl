@@ -8,8 +8,8 @@ Laws, checked after every command:
 
 - **replay**: the operator's decision log and every running slot
   controller's replay through their pure steps.
-- **one controller per slot**: every child of the slot supervisor is the
-  registered controller of exactly one slot.
+- **one controller per slot**: every process under a slot tree is the
+  registered controller of exactly one slot, and every tree a slot's own.
 - **crashes are the kills**: the keeper's crash window for each slot holds
   exactly the kills of that slot's controller since the keeper last started.
   No worker mode (garbage and torn pages included) crashes a controller.
@@ -56,27 +56,27 @@ so the tree itself never gives up here; `chryso_slots_tests` covers that.
     settle_ms => 0,
     floor => 0
 }).
--define(POOL, #{
-    device => chryso_fake_pool,
-    layout => ?LAYOUT,
-    round_ms => ?ROUND_MS,
-    round_deadline_ms => 30,
-    hang_rounds => ?HANG,
-    grace_rounds => 0,
-    resync_ms => 20,
-    start_deadline_ms => 500,
-    backoff => #{
-        first_ms => 10,
-        cap_ms => 40,
-        jitter => none,
-        clear_ms => 600000,
-        budget => ?BUDGET,
-        window_ms => 600000,
-        reset_on_success => false,
-        seed => 0
-    },
-    degraded_percent => 50
-}).
+-define(POOL,
+    maps:merge(pool_test_config:base({2, 1, 6}), #{
+        round_ms => ?ROUND_MS,
+        round_deadline_ms => 30,
+        hang_rounds => ?HANG,
+        grace_rounds => 0,
+        resync_ms => 20,
+        start_deadline_ms => 500,
+        backoff => #{
+            first_ms => 10,
+            cap_ms => 40,
+            jitter => none,
+            clear_ms => 600000,
+            budget => ?BUDGET,
+            window_ms => 600000,
+            reset_on_success => false,
+            seed => 0
+        },
+        degraded_percent => 50
+    })
+).
 
 prop_slots() ->
     ?FORALL(
@@ -186,10 +186,7 @@ postcondition(S, Call, Result) ->
 want({K, G}) ->
     ok = chryso_fake_pool:want(K, G, G * 7),
     until(fun() ->
-        case catch chryso_slots:want(K, G, G * 7) of
-            ok -> true;
-            _ -> false
-        end
+        returned(fun() -> chryso_slots:want(K, G, G * 7) end) =:= ok
     end).
 
 mode(K, Mode) ->
@@ -238,27 +235,39 @@ laws(#{hits := Hits}) ->
     Replay = [operator | [K || K <- ?SLOTS, is_pid(whereis(chryso_slots:name(K)))]],
     [{replay, W} || W <- Replay, replay(W) =/= match] ++
         [{orphan, P} || P <- children(), not lists:member(P, named())] ++
+        [{orphan_tree, P} || P <- slot_trees:trees(), not lists:member(P, trees())] ++
         [
             {crashes, K, crashes(K), maps:get(K, Hits, 0)}
          || K <- ?SLOTS, crashes(K) =/= maps:get(K, Hits, 0)
         ].
 
 replay(operator) ->
-    catch chryso_controller:replay(chryso_pool_operator, 1000);
+    returned(fun() -> chryso_controller:replay(chryso_pool_operator, 1000) end);
 replay(K) ->
-    catch chryso_controller:replay(chryso_slots:name(K), 1000).
+    returned(fun() -> chryso_controller:replay(chryso_slots:name(K), 1000) end).
 
 crashes(K) ->
-    case catch gen_server:call(chryso_slot_keeper, read, 1000) of
+    case returned(fun() -> gen_server:call(chryso_slot_keeper, read, 1000) end) of
         #{windows := W} -> length(maps:get(K, W, []));
         _ -> -1
     end.
 
+%% A call's value, or how it ended when its server was down or late.
+returned(Call) ->
+    case raises:outcome(Call) of
+        {returned, Value} -> Value;
+        Ended -> Ended
+    end.
+
+%% Every slot's liveness controller, through its tree.
 children() ->
-    [Pid || {_, Pid, _, _} <- supervisor:which_children(chryso_slot_sup), is_pid(Pid)].
+    slot_trees:controllers().
 
 named() ->
     [P || K <- ?SLOTS, P <- [whereis(chryso_slots:name(K))], is_pid(P)].
+
+trees() ->
+    [P || K <- ?SLOTS, P <- [whereis(chryso_slots:tree(K))], is_pid(P)].
 
 %% Every failed final claim, after the tree settles.
 settled(#{wants := Wants, modes := Modes, hits := Hits}) ->
@@ -305,8 +314,8 @@ converged(K, false, Mode, G) ->
     end.
 
 reason(K) ->
-    case catch chryso_controller:report(chryso_pool_operator, 1000) of
-        #{conditions := #{K := Conds}} ->
+    case chryso_controller:ask(chryso_pool_operator, report, 1000) of
+        {reply, #{conditions := #{K := Conds}}} ->
             case chryso_cond:get(controller, Conds) of
                 #{reason := R} -> R;
                 absent -> absent
@@ -334,6 +343,9 @@ start() ->
     {ok, _} = chryso_fake_pool:start(?LAYOUT),
     %% The dispatcher emits telemetry events (B6.11).
     {ok, _} = application:ensure_all_started(telemetry),
+    %% An owned slot never vacates, so every slot keeps its controller.
+    ok = pool_test_config:own(?SLOTS),
+    ok = chryso_fake_pool:hold_commits(),
     {ok, Sup} = chryso_orchestrator_sup:start_link(chryso_fake_root, ?DRIVERS, ?POOL),
     unlink(Sup),
     ok = until(fun() -> length(children()) =:= length(?SLOTS) end),
@@ -352,6 +364,7 @@ stop(_Sup) ->
     end,
     ok = chryso_fake_pool:stop(),
     ok = chryso_fake_root:stop(),
+    ok = pool_test_config:forget(),
     erase_wants().
 
 erase_wants() ->

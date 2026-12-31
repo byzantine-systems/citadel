@@ -14,8 +14,9 @@ and the engine's numbered reads, tears and late replies.
   outputs alone, after every step
 - **a stale read is the identity**: a read older in every stamp changes
   nothing
-- **a future tick answers nothing**: a page stamped after Root's counter
-  in the same read leaves the window as a torn read would
+- **a silent worker reads hung**: a worker that answered reads healthy, and
+  once silent reads hung within `hang_rounds + grace_rounds + 2` rounds,
+  with nothing new from Root
 - **regression is a fact about the set of reads**: `synced` reads
   `regressed` exactly when the latest read is behind the highest page of
   that generation, whatever order the reads were absorbed in
@@ -31,8 +32,8 @@ and the engine's numbered reads, tears and late replies.
 - **a committed identity is watched**: a read that carries the slot's newest
   commit is wanted with no intent, and an older commit changes no want
 - **every outcome is reached**: each verdict, each reason that matters, a
-  refusal, a loss, a late reply, a generation change mid-round, a
-  regression and a future tick, across the drawn runs
+  refusal, a loss, a late reply, a generation change mid-round and a
+  regression, across the drawn runs
 
 | Planted defect | Caught by |
 |---|---|
@@ -42,7 +43,7 @@ and the engine's numbered reads, tears and late replies.
 | a read before the bump answering the round | prop_the_window_is_a_homomorphism (seen only once a silent restart resets the page: while a worker's facts only grow, an old read changes no join) |
 | an older generation's bump outcome opening a round | prop_the_window_is_a_homomorphism |
 | the newest-wins page register made last-wins | prop_a_stale_read_is_the_identity |
-| the future-tick check dropped | prop_a_future_tick_answers_nothing |
+| a page stamped past a counter that stands still read as unknown (W83) | prop_a_silent_worker_reads_hung |
 | a regression decided by absorb order | prop_regression_is_a_fact_about_the_reads |
 | unreadable mapped to `live=false` | prop_live_is_the_verdict |
 | a new generation's `live` starting true | prop_never_live_before_an_answer |
@@ -59,7 +60,7 @@ and the engine's numbered reads, tears and late replies.
     prop_the_batch_rule/0,
     prop_the_window_is_a_homomorphism/0,
     prop_a_stale_read_is_the_identity/0,
-    prop_a_future_tick_answers_nothing/0,
+    prop_a_silent_worker_reads_hung/0,
     prop_regression_is_a_fact_about_the_reads/0,
     prop_live_is_the_verdict/0,
     prop_never_live_before_an_answer/0,
@@ -159,9 +160,8 @@ prop_the_batch_rule() ->
 %% A reference window fed by rules stated over inputs and outputs only: an
 %% outcome of a bump of the window's generation opens a round, and the
 %% newest page then answers it if its read came after the bump; a read after
-%% the outcome's mark answers it (unknown when torn or stamped after Root's
-%% counter); the window starts when a generation is first served; and a bump
-%% closes the open round first.
+%% the outcome's mark answers it (unknown when torn); the window starts when
+%% a generation is first served; and a bump closes the open round first.
 prop_the_window_is_a_homomorphism() ->
     ?FORALL(
         {P, Actions},
@@ -256,12 +256,12 @@ reference(In, Effects, M, #{window := W, mark := Mark, bump := Bump} = R0) ->
 %% The newest page by `{generation, seq}`, with its read. Two pages can
 %% share a stamp after a silent restart; the register settles the tie the
 %% same way whatever order the reads came in (`prop_stamp`).
-newest({observed, #{worker := Worker, seq := Seq, read := N, now := Now}}, #{newest := Old} = R) ->
+newest({observed, #{worker := Worker, seq := Seq, read := N}}, #{newest := Old} = R) ->
     case Worker of
         #{generation := G} ->
-            R#{newest := chryso_stamp:merge(Old, chryso_stamp:known({G, Seq}, {Worker, N, Now}))};
+            R#{newest := chryso_stamp:merge(Old, chryso_stamp:known({G, Seq}, {Worker, N}))};
         dormant ->
-            R#{newest := chryso_stamp:merge(Old, chryso_stamp:known({0, 0}, {dormant, N, Now}))};
+            R#{newest := chryso_stamp:merge(Old, chryso_stamp:known({0, 0}, {dormant, N}))};
         _ ->
             R
     end;
@@ -270,13 +270,12 @@ newest(_In, R) ->
 
 late_answer(W, Mark, #{newest := Newest}) ->
     case {chryso_heartbeat:phase(W), chryso_stamp:view(Newest)} of
-        {in_round, {_, {Worker, N, Now}}} when N > Mark ->
-            chryso_heartbeat:step({answer, facts(#{worker => Worker, now => Now})}, W);
+        {in_round, {_, {Worker, N}}} when N > Mark ->
+            chryso_heartbeat:step({answer, facts(#{worker => Worker})}, W);
         _ ->
             W
     end.
 
-facts(#{worker := #{heartbeat_ticks := T}, now := Now}) when T > Now -> unknown;
 facts(#{worker := #{generation := _} = W}) -> W;
 facts(_) -> unknown.
 
@@ -327,28 +326,24 @@ older(#{read := N, root_stamp := {RG, RI, RS}, seq := Seq} = Read, Back, Mark) -
         root := unknown
     }.
 
-prop_a_future_tick_answers_nothing() ->
+%% The anchor: a worker that answered at least two rounds reads healthy, and
+%% once it falls silent it reads hung within the window's own bound. Root
+%% publishes nothing meanwhile: its row and stamp stay as they were (W83).
+prop_a_silent_worker_reads_hung() ->
     ?FORALL(
-        {P, Actions},
-        case_(),
+        {P, G, Answered},
+        {params(), integer(1, 4), integer(2, 6)},
         begin
-            Steps = run(P, Actions),
-            #{after_model := M, env := Env} = lists:last([
-                #{after_model => element(2, chryso_slot_live:init(P)), env => env0()} | Steps
-            ]),
-            %% Numbered after every read so far, so it may answer a round.
-            Read = read_of(Env, #{read => maps:get(reads, Env) + 1}),
-            case Read of
-                #{worker := #{} = Worker, now := Now} ->
-                    Future = Read#{worker := Worker#{heartbeat_ticks := Now + 1}},
-                    Torn = Read#{worker := torn},
-                    equals(
-                        chryso_slot_live:window(chryso_slot_live:observe(Future, M)),
-                        chryso_slot_live:window(chryso_slot_live:observe(Torn, M))
-                    );
-                _ ->
-                    true
-            end
+            #{hang_rounds := Hang, grace_rounds := Grace} = P,
+            Round = [{tick, 100}, read, {answer, ok}, read],
+            Rounds = fun(N) -> lists:append(lists:duplicate(N, Round)) end,
+            Healthy = [{want, G}, {serve, G}, read] ++ Rounds(Answered),
+            Silent = Healthy ++ [{mode, stall}] ++ Rounds(Hang + Grace + 2),
+            Seen = fun(Actions) ->
+                #{after_model := M} = lists:last(run(P, Actions)),
+                {verdict(M), chryso_slot_live:hung(M)}
+            end,
+            equals({Seen(Healthy), Seen(Silent)}, {{healthy, none}, {hung, G}})
         end
     ).
 
@@ -660,7 +655,7 @@ actions(Opts) ->
     Answers = maps:get(answers, Opts, [ok, ok, ok, refused, lost, late, late_deadline]),
     ?LET(
         W,
-        vector(8, integer(0, 4)),
+        vector(7, integer(0, 4)),
         ?LET(
             N,
             integer(3, 30),
@@ -672,7 +667,7 @@ actions(Opts) ->
         )
     ).
 
-chunk([Wt, Wr, Wa, Wm, Wg, Wf, Ws, Wx], Answers) ->
+chunk([Wt, Wr, Wa, Wm, Wg, Ws, Wx], Answers) ->
     frequency([
         {1 + Wt, [{tick, oneof([1, 5, 10, 100])}]},
         {2 + Wr, [read]},
@@ -682,7 +677,6 @@ chunk([Wt, Wr, Wa, Wm, Wg, Wf, Ws, Wx], Answers) ->
         {1 + Wg, ?LET(G, integer(1, 4), [{want, G}, {serve, G}, read])},
         %% Root runs G before the BEAM wants it: the want alone serves.
         {Wg, ?LET(G, integer(1, 4), [{serve, G}, read, {want, G}])},
-        {Wf, [future]},
         {Ws, [stale]},
         {Wx, oneof([[regress], [{want, 0}], [{serve_other, 9}]])},
         {2 + Wa, rounds(Answers)}
@@ -724,15 +718,6 @@ resolve(read, _M, Env) ->
 resolve(torn, _M, Env) ->
     Env1 = work(Env),
     observed(read_of(Env1, #{worker => torn}), Env1);
-resolve(future, _M, Env) ->
-    Env1 = work(Env),
-    Read = read_of(Env1, #{}),
-    case Read of
-        #{worker := #{} = W, now := Now} ->
-            observed(Read#{worker := W#{heartbeat_ticks := Now + 7}}, Env1);
-        _ ->
-            observed(Read, Env1)
-    end;
 resolve(stale, _M, #{reads := R} = Env) when R > 1 ->
     Read = read_of(Env, #{}),
     {{observed, Read#{read := R - 1, seq := max(0, maps:get(seq, Read) - 1)}}, Env};
@@ -838,8 +823,7 @@ read_of(#{root := {State, RG}, root_seq := RS, gen := G, phase := Phase} = Env, 
             root => #{state => State, slot_generation => RG},
             root_stamp => {1, 1, RS},
             worker => Worker,
-            seq => Seq,
-            now => T + 1
+            seq => Seq
         },
         Over
     ).

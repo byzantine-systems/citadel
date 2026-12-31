@@ -108,3 +108,6 @@ __pycache__/
 fuzz-out/
 testbed-out/
 .hypothesis/
+
+## Apalache's logs, written beside the spec `quint verify` checks
+_apalache-out/

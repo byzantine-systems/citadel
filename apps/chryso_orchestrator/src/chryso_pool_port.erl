@@ -43,8 +43,10 @@ controller, the fleet, the dispatcher and the sampler each paid a whole
 pool read per request, reads arrived faster than they were served under
 TCG, and a command waited behind an unbounded queue of them (S39).
 `read_request/1` answers one slot as `#{root, root_stamp, worker, seq,
-now}`; `completions_request/0` answers every slot's completion window with
-its worker's `request_ack` and generation.
+want}`, or `{refused, bad_request}` with no device read for a slot the layout
+does not have; `slot_request/1` answers one slot's row of the snapshot with
+the snapshot's fence, refused the same way; `completions_request/0` answers
+every slot's completion window with its worker's `request_ack` and generation.
 
 The scan tick (`scan_ms`, 0 for none) recovers lost or coalesced
 notifications. It hints every slot this port committed and every slot its
@@ -63,6 +65,7 @@ recovery from a lost wake-up, and a request on it waited 20 s and more.
 -export([start_link/2, start_link/3]).
 -export([
     read_request/1,
+    slot_request/1,
     snapshot_request/0,
     bump_request/2,
     commit_request/3,
@@ -74,7 +77,9 @@ recovery from a lost wake-up, and a request on it waited 20 s and more.
     scan_request/0
 ]).
 -export([callback_mode/0, init/1, handle_event/4]).
--export_type([read/0, answer/0, entry/0, window/0, stats/0, options/0, snapshot/0]).
+-export_type([
+    read/0, slot_read/0, answer/0, entry/0, window/0, stats/0, options/0, snapshot/0
+]).
 
 -define(NAME, ?MODULE).
 -define(META, #{domain => [chryso, orchestrator, pool]}).
@@ -83,6 +88,13 @@ recovery from a lost wake-up, and a request on it waited 20 s and more.
 -define(U64, 16#FFFFFFFFFFFFFFFF).
 %% JournalEntry.payload, the most a request carries.
 -define(PAYLOAD, 192).
+%% A read, whatever its arity: one that names no slot of the layout is
+%% refused by `known_read/2`, never left to another clause.
+-define(IS_READ(R),
+    (R =:= snapshot orelse R =:= completions orelse
+        (is_tuple(R) andalso tuple_size(R) >= 1 andalso
+            (element(1, R) =:= read_slot orelse element(1, R) =:= slot)))
+).
 %% Every integer a body carries is a 64-bit unsigned field.
 -define(IS_U64(X), (is_integer(X) andalso X >= 0 andalso X =< ?U64)).
 
@@ -92,7 +104,6 @@ recovery from a lost wake-up, and a request on it waited 20 s and more.
     root_stamp := {non_neg_integer(), non_neg_integer(), non_neg_integer()},
     worker := chryso_slot_observe:worker(),
     seq := non_neg_integer(),
-    now := non_neg_integer(),
     want := none | #{generation := pos_integer(), identity_crc := non_neg_integer()}
 }.
 
@@ -111,6 +122,14 @@ command is never planned from it. `identity` is the slot's last commit, as
             identity := none | #{generation := pos_integer(), workload := non_neg_integer()}
         }
     ],
+    fence := none | #{root_generation := non_neg_integer(), seq := non_neg_integer()}
+}.
+
+-doc "One slot's row of a `snapshot()` with the snapshot's fence: what one slot's lifecycle reads.".
+-type slot_read() :: #{
+    root := chryso_slot_observe:root_row(),
+    worker := chryso_slot_observe:worker(),
+    identity := none | #{generation := pos_integer(), workload := non_neg_integer()},
     fence := none | #{root_generation := non_neg_integer(), seq := non_neg_integer()}
 }.
 
@@ -190,6 +209,11 @@ snapshot_request() ->
 -spec read_request(K :: non_neg_integer()) -> {atom(), term()}.
 read_request(K) ->
     {?NAME, {read_slot, K}}.
+
+-doc "The server and request for slot `K`'s row of the snapshot and its fence (`slot_read()`).".
+-spec slot_request(K :: non_neg_integer()) -> {atom(), term()}.
+slot_request(K) ->
+    {?NAME, {slot, K}}.
 
 -doc "The server and request to bump slot `K`'s round, fenced by identity generation `G`.".
 -spec bump_request(K :: non_neg_integer(), G :: pos_integer()) -> {atom(), term()}.
@@ -287,19 +311,25 @@ handle_event({timeout, scan}, scan, open, #{scan_ms := Scan} = Data) ->
                 {state_timeout, ?BACKOFF_FIRST, reopen} | scan(Scan)
             ]}
     end;
-handle_event({call, From}, Read, _State, Data) when
-    Read =:= snapshot; Read =:= completions; is_tuple(Read), element(1, Read) =:= read_slot
-->
+handle_event({call, From}, Read, _State, Data) when ?IS_READ(Read) ->
     %% Every read already waiting is answered from the same observation,
     %% taken now, after each of them arrived: one device read per batch
     %% however many readers there are, so reads cannot queue without bound
     %% ahead of a command (S39).
-    Batch = [{From, Read} | waiting_reads()],
-    View = decode(Batch, observe(Data), Data),
-    Replies = [{reply, F, read_answer(R, View)} || {F, R} <- Batch],
-    case View of
-        #{slots := Slots} -> {keep_state, Data#{seen := live(Slots)}, Replies};
-        #{} -> {keep_state_and_data, Replies}
+    {Batch, Bad} = lists:partition(
+        fun({_, R}) -> known_read(R, Data) end, [{From, Read} | waiting_reads()]
+    ),
+    Refused = [{reply, F, {refused, bad_request}} || {F, _} <- Bad],
+    case Batch of
+        [] ->
+            {keep_state_and_data, Refused};
+        [_ | _] ->
+            View = decode(Batch, observe(Data), Data),
+            Replies = Refused ++ [{reply, F, read_answer(R, View)} || {F, R} <- Batch],
+            case View of
+                #{slots := Slots} -> {keep_state, Data#{seen := live(Slots)}, Replies};
+                #{} -> {keep_state_and_data, Replies}
+            end
     end;
 handle_event({call, From}, stats, _State, Data) ->
     {keep_state_and_data, [{reply, From, stats(Data)}]};
@@ -515,13 +545,18 @@ live(Slots) ->
 -spec waiting_reads() -> [{gen_statem:from(), term()}].
 waiting_reads() ->
     receive
-        {'$gen_call', From, Read} when
-            Read =:= snapshot; Read =:= completions; is_tuple(Read), element(1, Read) =:= read_slot
-        ->
+        {'$gen_call', From, Read} when ?IS_READ(Read) ->
             [{From, Read} | waiting_reads()]
     after 0 ->
         []
     end.
+
+%% A slot read names a slot of the layout. Any other costs no device read.
+-spec known_read(term(), data()) -> boolean().
+known_read({Tag, K}, #{layout := #{classes := Classes}}) when Tag =:= read_slot; Tag =:= slot ->
+    is_integer(K) andalso K >= 0 andalso K < length(Classes);
+known_read(Read, _Data) ->
+    Read =:= snapshot orelse Read =:= completions.
 
 %% One observation of the pool and Root's page: every read kind is a
 %% function of it, so a batch costs one device read of each.
@@ -537,18 +572,19 @@ observe(#{device := Device}) ->
 decode(Batch, #{pool := Pool, root := Root}, #{layout := #{classes := Classes} = Layout}) ->
     Kinds = lists:usort([read_kind(R) || {_, R} <- Batch]),
     Rooted =
-        case lists:member(read_slot, Kinds) orelse lists:member(snapshot, Kinds) of
-            true ->
+        case Kinds -- [completions] of
+            [_ | _] ->
                 #{
                     pool => Pool,
                     knowledge => chryso_observe:view(chryso_root_page:knowledge(Root, [])),
                     slots => list_to_tuple(chryso_pool_page:slots(Pool, Root, Layout))
                 };
-            false ->
+            [] ->
                 #{}
         end,
+    %% A slot's row is the snapshot's, so both kinds decode the identities once.
     Snapshot =
-        case lists:member(snapshot, Kinds) of
+        case lists:member(snapshot, Kinds) orelse lists:member(slot, Kinds) of
             true -> #{snapshot => snapshot(Rooted, chryso_pool_page:identities(Pool, Layout))};
             false -> #{}
         end,
@@ -566,22 +602,28 @@ decode(Batch, #{pool := Pool, root := Root}, #{layout := #{classes := Classes} =
         end,
     maps:merge(maps:merge(Rooted, Snapshot), Completions).
 
--spec read_kind(term()) -> read_slot | snapshot | completions.
+-spec read_kind(term()) -> read_slot | slot | snapshot | completions.
 read_kind({read_slot, _}) -> read_slot;
+read_kind({slot, _}) -> slot;
 read_kind(snapshot) -> snapshot;
 read_kind(completions) -> completions.
 
 -spec read_answer(term(), map()) -> term().
-read_answer({read_slot, K}, View) -> read_slot(K, View);
-read_answer(snapshot, #{snapshot := Answer}) -> Answer;
-read_answer(completions, #{completions := Answer}) -> Answer.
+read_answer({read_slot, K}, View) ->
+    read_slot(K, View);
+read_answer({slot, K}, #{snapshot := #{slots := Rows, fence := Fence}}) ->
+    (maps:remove(slot, lists:nth(K + 1, Rows)))#{fence => Fence};
+read_answer(snapshot, #{snapshot := Answer}) ->
+    Answer;
+read_answer(completions, #{completions := Answer}) ->
+    Answer.
 
 -spec read_slot(non_neg_integer(), map()) -> read().
 read_slot(K, #{pool := Pool, knowledge := Knowledge, slots := Slots}) ->
-    {Stamp, Now} =
+    Stamp =
         case Knowledge of
-            unknown -> {{0, 0, 0}, 0};
-            #{root_generation := G, beam_incarnation := I, seq := S, now := N} -> {{G, I, S}, N}
+            unknown -> {0, 0, 0};
+            #{root_generation := G, beam_incarnation := I, seq := S} -> {G, I, S}
         end,
     #{root := Row, worker := Worker, stats := #{status_seq := Seq}} = element(K + 1, Slots),
     #{
@@ -589,7 +631,6 @@ read_slot(K, #{pool := Pool, knowledge := Knowledge, slots := Slots}) ->
         root_stamp => Stamp,
         worker => Worker,
         seq => Seq,
-        now => Now,
         want => chryso_pool_page:committed(Pool, K, tuple_size(Slots))
     }.
 

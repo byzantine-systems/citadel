@@ -1,8 +1,8 @@
 -module(chryso_controller_sup).
 -moduledoc """
 The controllers, `one_for_one`: each is independent and reads Root afresh
-when it restarts. Today that is the driver lifecycle. Slot controllers join
-here later.
+when it restarts. Today that is the driver lifecycle. The pool's
+controllers are under `chryso_pool_sup`.
 """.
 -behaviour(supervisor).
 

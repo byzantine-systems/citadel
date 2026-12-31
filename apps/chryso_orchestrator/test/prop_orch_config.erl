@@ -38,6 +38,8 @@ against the real `chryso_orchestrator_app:validate/1`:
 pos() -> integer(1, 1 bsl 40).
 non_neg() -> integer(0, 1 bsl 40).
 u32() -> integer(1, 16#FFFFFFFF).
+%% A wait: up to 2^32 - 1 ms, with the top drawn on purpose.
+ms(Least) -> oneof([integer(Least, 60000), integer(Least, 16#FFFFFFFF), 16#FFFFFFFF]).
 
 good(device) ->
     chryso_root_files;
@@ -47,7 +49,9 @@ good(drivers) ->
     ?LET(L, non_empty(list(integer(0, 62))), lists:usort(L));
 good(K) when K =:= backoff_ms; K =:= slot_backoff_ms ->
     ?LET({A, B}, {u32(), u32()}, {min(A, B), max(A, B)});
-good(K) when K =:= settle_ms; K =:= floor; K =:= grace_rounds -> non_neg();
+good(settle_ms) ->
+    ms(0);
+good(K) when K =:= floor; K =:= grace_rounds -> non_neg();
 good(pool) ->
     elements([none, on]);
 good(pool_layout) ->
@@ -58,22 +62,47 @@ good(pool_layout) ->
         ?LET(B, integer(0, 63 - S - L), {S, L, B})
     );
 good(K) when K =:= slot_budget; K =:= pool_poison_budget -> oneof([infinity, pos()]);
+good(pool_disruption_count) ->
+    oneof([infinity, 0, non_neg()]);
+good(pool_disruption_percent) ->
+    integer(0, 100);
 good(hang_rounds) ->
     integer(2, 100);
 good(K) when K =:= pool_scan_ms; K =:= pool_metrics_ms -> oneof([0, integer(10, 60000)]);
+good(pool_routes_ms) ->
+    integer(10, 60000);
+%% A tick with no off value is at least 10 ms.
+good(K) when K =:= scan_ms; K =:= round_ms; K =:= pool_resync_ms; K =:= pool_completions_ms ->
+    ms(10);
+good(K) when K =:= pool_dispatch_burst; K =:= pool_dispatch_window_ms -> u32();
+good(pool_max_pending) ->
+    integer(1, 65536);
 good(pool_metrics_ring) ->
     integer(1, 65536);
 good(degraded_percent) ->
     integer(0, 100);
+good(class_period_us) ->
+    pos();
 good(_PositiveMs) ->
-    pos().
+    ms(1).
 
 keys() -> lists:sort(maps:keys(chryso_orch_config:shapes())).
 
-%% A whole valid config: every key drawn, then the class period derived from
-%% the rounds when the pool is on (the cross-key rule), by construction.
+%% A whole valid config: every key drawn, then with the pool on the class
+%% period derived from the rounds and the round deadline drawn below the
+%% round (the two cross-key rules), by construction.
 config() ->
-    ?LET(Values, [good(K) || K <- keys()], fix_period(maps:from_list(lists:zip(keys(), Values)))).
+    ?LET(
+        {Values, Share},
+        {[good(K) || K <- keys()], integer(0, 999)},
+        fix_deadline(Share, fix_period(maps:from_list(lists:zip(keys(), Values))))
+    ).
+
+%% `Share` thousandths of the way from 1 to one below the round.
+fix_deadline(Share, #{pool := on, round_ms := R} = C) ->
+    C#{round_deadline_ms := 1 + (R - 2) * Share div 999};
+fix_deadline(_Share, C) ->
+    C.
 
 fix_period(#{pool := on, round_ms := R, hang_rounds := H, class_period_us := P} = C) when
     R * H * 1000 =< 2 * P
@@ -109,12 +138,25 @@ out_of_range(K) ->
         int when K =:= degraded_percent -> [101];
         int when K =:= pool_metrics_ring -> [0, 65537];
         int when K =:= pool_scan_ms; K =:= pool_metrics_ms -> [-1, 9, 60001];
-        int -> [0];
-        int_or_infinity -> [0];
-        int_list -> [[1, 1], []];
-        {tuple, 2} -> [[5, 4], [0, 5]];
-        {tuple, 3} -> [[0, 0, 6], [12, 4, 48]];
-        {one_of, _} -> []
+        int when K =:= pool_routes_ms -> [0, 9, 60001];
+        int when K =:= scan_ms; K =:= round_ms; K =:= pool_resync_ms; K =:= pool_completions_ms ->
+            [0, 9];
+        int when K =:= pool_dispatch_burst; K =:= pool_dispatch_window_ms -> [0, 16#100000000];
+        int when K =:= pool_max_pending -> [0, 65537];
+        int when K =:= pool_disruption_percent -> [-1, 101];
+        int_or_infinity when K =:= pool_disruption_count -> [-1];
+        int ->
+            [0];
+        int_or_infinity ->
+            [0];
+        int_list ->
+            [[1, 1], []];
+        {tuple, 2} ->
+            [[5, 4], [0, 5]];
+        {tuple, 3} ->
+            [[0, 0, 6], [12, 4, 48]];
+        {one_of, _} ->
+            []
     end.
 
 %% A document's JSON, decoded as the escript decodes it.

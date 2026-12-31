@@ -62,6 +62,9 @@ const Suite = struct {
     lionsos: bool = false,
     // Links libhegel and runs as a glibc executable (see the header).
     hegel: bool = false,
+    // Replays the Quint spec's corpus from -Dquint-traces (`--replay DIR`),
+    // and is skipped without it.
+    replay: bool = false,
 };
 
 const suites = [_]Suite{
@@ -87,7 +90,9 @@ const suites = [_]Suite{
     // spec.c and spec_writer.c build as sources so they also meet the conversion warnings.
     .{ .name = "root_spec", .source = "root/suite_root_spec.c", .unit_dir = "../../src/pd/root", .extra_include_dirs = &.{ "../../src/pd/root/policy", "../../src/lib/abi" }, .generated_abi = true, .extra_flags = &abi_flags, .sources = &.{ "../../src/pd/root/spec.c", "../../src/lib/abi/spec_writer.c" }, .units = &.{} },
     // The composition main.c performs, built from every pure Root unit it uses.
-    .{ .name = "root_fallback", .traces = "root-traces", .source = "root/suite_root_fallback.c", .unit_dir = "../../src/pd/root", .extra_include_dirs = &.{ "../../src/pd/root/policy", "../../src/lib/abi" }, .generated_abi = true, .extra_flags = &abi_flags, .sources = &.{ "prop.c", "../../src/pd/root/restart_plan.c", "../../src/pd/root/spec.c", "../../src/pd/root/command.c", "../../src/pd/root/status.c", "../../src/lib/abi/spec_writer.c" }, .units = &.{} },
+    .{ .name = "root_fallback", .traces = "root-traces", .source = "root/suite_root_fallback.c", .unit_dir = "../../src/pd/root", .extra_include_dirs = &.{ "../../src/pd/root/policy", "../../src/lib/abi" }, .generated_abi = true, .extra_flags = &abi_flags, .sources = &.{ "prop.c", "root/root_sut.c", "../../src/pd/root/restart_plan.c", "../../src/pd/root/spec.c", "../../src/pd/root/command.c", "../../src/pd/root/status.c", "../../src/lib/abi/spec_writer.c" }, .units = &.{} },
+    // The same composition held to the Quint spec's traces (specs/root).
+    .{ .name = "root_quint", .replay = true, .source = "root/suite_root_quint.c", .unit_dir = "../../src/pd/root", .extra_include_dirs = &.{ "../../src/pd/root/policy", "../../src/lib/abi" }, .generated_abi = true, .extra_flags = &abi_flags, .sources = &.{ "root/root_sut.c", "../../src/pd/root/restart_plan.c", "../../src/pd/root/spec.c", "../../src/pd/root/command.c", "../../src/pd/root/status.c", "../../src/lib/abi/spec_writer.c" }, .units = &.{} },
     .{ .name = "root_command", .source = "root/suite_root_command.c", .unit_dir = "../../src/pd/root", .extra_include_dirs = &.{"../../src/pd/root/policy"}, .generated_abi = true, .extra_flags = &abi_flags, .sources = &.{"../../src/pd/root/command.c"}, .units = &.{} },
     .{ .name = "identity_gate", .source = "worker/suite_identity_gate.c", .unit_dir = "../../src/pd/worker/native", .extra_include_dirs = &.{"../../src/lib/abi"}, .generated_abi = true, .extra_flags = &abi_flags, .sources = &.{ "prop.c", "../../src/pd/worker/native/identity_gate.c", "../../src/lib/abi/identity_writer.c" }, .units = &.{} },
     // The timing fixtures' sample summaries (B6.11), against qsort and a 128-bit reference.
@@ -157,6 +162,7 @@ pub fn build(b: *std.Build) void {
     const lionsos_src = b.option([]const u8, "lionsos-src", "LionsOS tree, for suites over its pure headers");
     const hegel = b.option([]const u8, "hegel", "libhegel prefix (include/hegel.h, lib/libhegel_c.a), for the Hegel suites");
     const glibc = b.option([]const u8, "glibc", "glibc prefix whose loader runs the Hegel suites");
+    const quint_traces = b.option([]const u8, "quint-traces", "Quint spec corpus as .lines (.#quint-root-lines), for the replay suites");
     const gnu = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu });
     for (variants) |variant| {
         for (suites) |suite| {
@@ -167,6 +173,7 @@ pub fn build(b: *std.Build) void {
             else
                 continue;
             if (suite.hegel and (hegel == null or glibc == null or !linux)) continue;
+            if (suite.replay and quint_traces == null) continue;
             const exe = b.addExecutable(.{
                 .name = b.fmt("suite_{s}_{s}", .{ suite.name, variant.suffix }),
                 .linkage = if (suite.hegel) .dynamic else if (linux) .static else null,
@@ -210,6 +217,11 @@ pub fn build(b: *std.Build) void {
                 break :blk loader;
             } else b.addRunArtifact(exe);
             if (suite.vectors) run.addDirectoryArg(golden_vectors);
+            if (suite.replay) {
+                // The directory is hashed, so a new corpus reruns the suite.
+                run.addArg("--replay");
+                run.addDirectoryArg(.{ .cwd_relative = quint_traces.? });
+            }
             run.expectExitCode(0);
             test_step.dependOn(&run.step);
 

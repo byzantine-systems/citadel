@@ -65,10 +65,20 @@ pool(Started) ->
 dispatcher(Overrides) ->
     %% The dispatcher emits telemetry events (B6.11).
     {ok, _} = application:ensure_all_started(telemetry),
-    {ok, D} = chryso_dispatch:start_link(config(Overrides)),
+    #{routes := Source} = Config = config(Overrides),
+    Want = length(Source()),
+    {ok, D} = chryso_dispatch:start_link(Config),
     unlink(D),
-    %% The first routes read is in before any submit.
-    ok = until(fun() -> lists:keymember(routes, 1, [I || {I, _} <- chryso_dispatch:decisions()]) end),
+    %% Every route is in, its journal head read, before any submit.
+    ok = until(fun() ->
+        lists:any(
+            fun
+                ({{routes, R}, _}) -> length(R) =:= Want;
+                (_) -> false
+            end,
+            chryso_dispatch:decisions()
+        )
+    end),
     D.
 
 stop(Pids) ->

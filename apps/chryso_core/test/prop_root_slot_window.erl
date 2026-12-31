@@ -17,23 +17,27 @@ against a closed vocabulary; nothing read becomes an atom.
 -export([prop_slot_model_agrees_with_c/0]).
 -compile([nowarn_missing_spec, nowarn_missing_doc]).
 
+%% The corpus is fixed, so one case covers it and a larger -n repeats it.
 prop_slot_model_agrees_with_c() ->
-    ?FORALL(
-        File,
-        exactly(corpus_file()),
-        begin
-            {ok, Bin} = file:read_file(File),
-            [Header | Lines] = [L || L <- binary:split(Bin, <<"\n">>, [global]), L =/= <<>>],
-            <<"slot-window 1 count ", Count/binary>> = Header,
-            Diverged = [{N, Why} || {N, L} <- numbered(Lines), {error, Why} <- [replay(L)]],
-            ?WHENFAIL(
-                ?LOG_ERROR("~b of ~b slot cases diverged, first:~n~p", [
-                    length(Diverged), length(Lines), lists:sublist(Diverged, 5)
-                ]),
-                binary_to_integer(Count) =:= length(Lines) andalso Lines =/= [] andalso
-                    Diverged =:= []
-            )
-        end
+    proper:numtests(
+        1,
+        ?FORALL(
+            File,
+            exactly(corpus_file()),
+            begin
+                {ok, Bin} = file:read_file(File),
+                [Header | Lines] = [L || L <- binary:split(Bin, <<"\n">>, [global]), L =/= <<>>],
+                <<"slot-window 1 count ", Count/binary>> = Header,
+                Diverged = [{N, Why} || {N, L} <- numbered(Lines), {error, Why} <- [replay(L)]],
+                ?WHENFAIL(
+                    ?LOG_ERROR("~b of ~b slot cases diverged, first:~n~p", [
+                        length(Diverged), length(Lines), lists:sublist(Diverged, 5)
+                    ]),
+                    binary_to_integer(Count) =:= length(Lines) andalso Lines =/= [] andalso
+                        Diverged =:= []
+                )
+            end
+        )
     ).
 
 corpus_file() ->

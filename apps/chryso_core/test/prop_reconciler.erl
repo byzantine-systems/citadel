@@ -23,6 +23,7 @@ intents with which of them are valid.
 | a reference in the model | prop_models_are_plain_data |
 | a recovering driver reads ready (in `chryso_lifecycle`) | prop_lifecycle_ready_is_its_condition |
 | an absent `ready` counted as not ready (in `counts/2`) | prop_counts_tally_ready |
+| a module with no `done/1` read as done | prop_done_is_opt_in |
 
 `prop_every_move_is_attempted` is the reach claim: every allowed row is
 taken, and every forbidden move's `{Phase, Kind}` is attempted, so the
@@ -44,6 +45,7 @@ table law also sees inputs aimed at moves it rules out.
     prop_models_are_plain_data/0,
     prop_lifecycle_ready_is_its_condition/0,
     prop_counts_tally_ready/0,
+    prop_done_is_opt_in/0,
     prop_every_move_is_attempted/0
 ]).
 %% Shared with prop_decisions, which logs the same instances' runs.
@@ -282,6 +284,18 @@ prop_counts_tally_ready() ->
                 {I, lists:member(absent, Statuses)},
                 equals(chryso_reconciler:counts(Mod, M), Expected)
             )
+        end
+    ).
+
+%% No instance here exports `done/1`, so none is ever done.
+prop_done_is_opt_in() ->
+    ?FORALL(
+        {I, Params, Plan},
+        case_(),
+        begin
+            {M, _} = run(I, Params, Plan),
+            Mod = mod(I),
+            not erlang:function_exported(Mod, done, 1) andalso not chryso_reconciler:done(Mod, M)
         end
     ).
 

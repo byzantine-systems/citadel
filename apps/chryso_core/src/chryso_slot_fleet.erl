@@ -50,6 +50,10 @@ Laws (`prop_slot_fleet`), each with the planted defect that breaks it:
   highest taken instead)
 - P1: no workload is placed again once its slots were quarantined
   `poison_budget` times, until pardoned (the tally never consulted)
+- C1: a slot's `ready` condition keeps `since` at the time its status last
+  changed (the condition rebuilt at every report)
+- W1: the wake names the earliest slot deadline, with or without a command
+  out (no timer while one is out)
 - R1: after adoption no workload owns two slots, and every adopted slot's
   owner is the workload its identity named at the generation Root shows
   live or quarantined (a stopped slot adopted)
@@ -57,8 +61,10 @@ Laws (`prop_slot_fleet`), each with the planted defect that breaks it:
 -behaviour(chryso_reconciler).
 
 -export([init/1, observe/2, event/2, plan/1, report/1, phase/1, kind/1, transitions/0, admit/2]).
--export([slots/1, life/2, owners/1, ready_routes/1, view/1]).
--export_type([model/0, params/0]).
+-export([slots/1, life/2, ready_routes/1, view/1]).
+%% For a slot on its own (`chryso_slot_unit`), so both read one rule.
+-export([adoptable/2]).
+-export_type([model/0, params/0, view/0]).
 
 -doc """
 The fleet's settings: each slot's class (slot 0 first), the per-slot
@@ -68,14 +74,15 @@ lifecycle config and the disruption budgets.
     classes := [non_neg_integer()],
     life := chryso_slot_life:config(),
     budgets := [map()],
-    %% Quarantines of one workload's slots before it is refused (default 2).
-    poison_budget => pos_integer() | infinity
+    %% Quarantines of one workload's slots before it is refused.
+    poison_budget := pos_integer() | infinity
 }.
 
 -doc "The fleet.".
 -opaque model() :: #{
     classes := #{non_neg_integer() => non_neg_integer()},
     slots := #{non_neg_integer() => chryso_slot_life:life()},
+    conds := #{non_neg_integer() => chryso_cond:conds()},
     budgets := chryso_budget:budgets(),
     now := non_neg_integer(),
     unreadable := boolean(),
@@ -86,7 +93,7 @@ lifecycle config and the disruption budgets.
 
 -doc "Build the fleet from validated params.".
 -spec init(term()) -> {ok, model()} | {error, {bad_config, atom()}}.
-init(#{classes := Classes, life := Life, budgets := Budgets} = Params) when
+init(#{classes := Classes, life := Life, budgets := Budgets, poison_budget := Poison}) when
     is_list(Classes), Classes =/= []
 ->
     case chryso_budget:new(Budgets) of
@@ -96,12 +103,13 @@ init(#{classes := Classes, life := Life, budgets := Budgets} = Params) when
             {ok, #{
                 classes => maps:from_list(lists:enumerate(0, Classes)),
                 slots => Slots,
+                conds => published(Slots, #{}, 0),
                 budgets => B,
                 now => 0,
                 unreadable => true,
                 adopted => false,
                 poison => #{},
-                poison_budget => maps:get(poison_budget, Params, 2)
+                poison_budget => Poison
             }};
         {error, _} ->
             {error, {bad_config, budgets}}
@@ -158,13 +166,19 @@ adopt(Facts, #{slots := Slots} = M) ->
     ),
     M#{slots := Slots1}.
 
+-doc "Whether Root's row shows the commit at generation `G` live or quarantined.".
+-spec adoptable(Root :: term(), G :: term()) -> boolean().
 adoptable(#{state := State, slot_generation := G}, G) ->
     State =:= live orelse State =:= quarantined;
 adoptable(_Root, _G) ->
     false.
 
-%% Counts each owner whose slot moved into quarantined since Before.
-tally(Before, #{slots := After, poison := Poison} = M) ->
+%% Counts each owner whose slot moved into quarantined since Before, and
+%% publishes every slot's condition as it now stands.
+tally(Before, #{slots := After, conds := Conds, now := Now} = M) ->
+    tally_poison(Before, M#{conds := published(After, Conds, Now)}).
+
+tally_poison(Before, #{slots := After, poison := Poison} = M) ->
     Hit = [
         Owner
      || K := L <- After,
@@ -214,37 +228,29 @@ plan(#{slots := Slots} = M) ->
 
 -doc "Each slot's `ready` condition, and when to run next.".
 -spec report(model()) -> #{conditions := map(), wake := chryso_wake:wake()}.
-report(#{slots := Slots, now := Now} = M) ->
-    Conds =
-        #{
-            K => ready_cond(L, Now)
-         || K := L <- Slots
-        },
+report(#{conds := Conds} = M) ->
     #{conditions => Conds, wake => wake(M)}.
 
-ready_cond(L, Now) ->
-    {Status, Reason} =
-        case chryso_slot_life:phase(L) of
-            ready -> {true, ready};
-            unassigned -> {false, unassigned};
-            gone -> {false, gone};
-            P -> {false, P}
-        end,
+%% Set into what was published before, so `since` moves only with the
+%% status (law C1).
+published(Slots, Conds, Now) ->
+    #{K => ready_cond(L, Now, maps:get(K, Conds, chryso_cond:new())) || K := L <- Slots}.
+
+ready_cond(L, Now, Conds) ->
+    Phase = chryso_slot_life:phase(L),
     {_, C} = chryso_cond:set(
-        ready, Status, Reason, chryso_slot_life:generation(L), Now, chryso_cond:new()
+        ready, Phase =:= ready, Phase, chryso_slot_life:generation(L), Now, Conds
     ),
     C.
 
+%% Every slot's own deadline, and a wait while a command is out (law W1).
 wake(#{slots := Slots} = M) ->
-    case phase(M) of
-        in_flight ->
-            chryso_wake:wait();
-        idle ->
-            case [At || _ := L <- Slots, At <- [chryso_slot_life:wake(L)], At =/= none] of
-                [] -> chryso_wake:converged();
-                Ats -> chryso_wake:at(lists:min(Ats), retry)
-            end
-    end.
+    Timers = [
+        chryso_wake:at(At, retry)
+     || _ := L <- Slots, At <- [chryso_slot_life:wake(L)], At =/= none
+    ],
+    Pending = [chryso_wake:wait() || phase(M) =:= in_flight],
+    chryso_wake:all(Pending ++ Timers).
 
 -doc "`in_flight` while any slot has a command out.".
 -spec phase(model()) -> chryso_reconciler:phase().
@@ -380,10 +386,8 @@ slots(#{slots := Slots}) -> Slots.
 -spec life(non_neg_integer(), model()) -> chryso_slot_life:life().
 life(K, #{slots := Slots}) -> maps:get(K, Slots).
 
--doc "Each placed workload and the slot it owns.".
--spec owners(model()) -> #{term() => non_neg_integer()}.
-owners(#{slots := Slots}) -> owners_of(Slots).
-
+%% Each placed workload and the slot it owns.
+-spec owners_of(#{non_neg_integer() => chryso_slot_life:life()}) -> #{term() => non_neg_integer()}.
 owners_of(Slots) ->
     maps:from_list([{W, K} || K := L <- Slots, W <- [chryso_slot_life:owner(L)], W =/= none]).
 
@@ -395,7 +399,10 @@ ready_routes(#{slots := Slots, classes := Classes}) ->
      || K := L <- Slots, chryso_slot_life:phase(L) =:= ready
     ]).
 
+-doc "Every slot's view, by slot.".
+-type view() :: #{non_neg_integer() => chryso_slot_life:view()}.
+
 -doc "The one observation: every slot's view.".
--spec view(model()) -> #{non_neg_integer() => map()}.
+-spec view(model()) -> view().
 view(#{slots := Slots}) ->
     #{K => chryso_slot_life:view(L) || K := L <- Slots}.

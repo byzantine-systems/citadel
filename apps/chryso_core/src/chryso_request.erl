@@ -65,7 +65,7 @@ Terminal states absorb, and `view/1` is the one observation. Laws
 - `submitted = completed + cancelled + expired + unknown + pending` after
   every event, and the ledger holds at most `max_pending + keep` requests
   (a loss not counted, an expiry not counted)
-- `buckets/1` is a homomorphism onto the WBS buckets: `admitted =
+- `buckets/1` conserves the total over the WBS buckets: `admitted =
   completed + failed + expired + in_flight` after every event (a late
   completion counted as completed). It is not injective: `failed` merges
   failing completions, cancellations and losses

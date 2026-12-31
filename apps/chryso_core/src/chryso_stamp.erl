@@ -22,7 +22,9 @@ instance, each with the planted defect that breaks it:
 
 - `merge` is associative, commutative and idempotent, with `unknown()` its
   identity, so folding reads in any order, repeated or not, gives one
-  answer (the first argument kept on a tie)
+  answer (the first argument kept on a tie). The carrier is values with one
+  exact form, which decoded pages are: `1` and `1.0` at one stamp compare
+  equal and keep whichever came first
 - for distinct stamps the greater one's pair wins (the older kept)
 - for equal stamps the result is one of the two pairs, the same whichever
   comes first: a tie is a relation, not a choice of side (a third value
