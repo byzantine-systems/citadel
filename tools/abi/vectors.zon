@@ -211,6 +211,14 @@
     .{ .name = "arena_status_version", .checker = "arena_status", .edits = .{.{ .set = .{ .field = "version", .value = 2 } }}, .expect = .version },
     .{ .name = "arena_status_call_unknown", .checker = "arena_status", .edits = .{.{ .set = .{ .field = "last_refused_call", .value = 5 } }}, .expect = .unknown_kind },
 
+    // Entropy status.
+    .{ .name = "rng_status_ok", .checker = "rng_status", .expect = .ok },
+    .{ .name = "rng_status_unseeded", .checker = "rng_status", .edits = .{ .{ .set = .{ .field = "quality", .value = 0 } }, .{ .set = .{ .field = "source", .value = 0 } }, .{ .set = .{ .field = "health", .value = 0 } } }, .expect = .ok },
+    .{ .name = "rng_status_saturated", .checker = "rng_status", .edits = .{ .{ .set = .{ .field = "requests", .value = 0xffff_ffff_ffff_ffff } }, .{ .set = .{ .field = "bytes", .value = 0xffff_ffff_ffff_ffff } } }, .expect = .ok },
+    .{ .name = "rng_status_magic", .checker = "rng_status", .base = .zeroes, .expect = .magic },
+    .{ .name = "rng_status_version", .checker = "rng_status", .edits = .{.{ .set = .{ .field = "version", .value = 2 } }}, .expect = .version },
+    .{ .name = "rng_status_quality_unknown", .checker = "rng_status", .edits = .{.{ .set = .{ .field = "quality", .value = 3 } }}, .expect = .unknown_kind },
+
     // Pool commands and replies.
     .{ .name = "pool_command_ok", .checker = "pool_command", .expect = .ok },
     .{ .name = "pool_command_extremes", .checker = "pool_command", .edits = .{ .{ .set = .{ .field = "slot", .value = 0xffff } }, .{ .set = .{ .field = "generation", .value = 0xffff_ffff_ffff_ffff } } }, .expect = .ok },

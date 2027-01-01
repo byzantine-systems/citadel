@@ -5,10 +5,15 @@ from __future__ import annotations
 import asyncio
 import re
 
-from chryso_testbed import probes
-from chryso_testbed.console import Hit
+from chryso_testbed import probes, rng
+from chryso_testbed.console import Hit, ScenarioFailure
 from chryso_testbed.machine import Machine
-from chryso_testbed.scenario import BEAM_FAULTS_EXPECTED, Context, registry
+from chryso_testbed.scenario import (
+    BEAM_FAULTS_EXPECTED,
+    MON_FAULT,
+    Context,
+    registry,
+)
 
 GROUP = "boot"
 MILESTONES = (
@@ -170,24 +175,94 @@ async def beam_restart(ctx: Context) -> None:
         probes.require_absent(m, r"ROOT\|giveup", "Root gave up on a child")
 
 
+# --- entropy ----------------------------------------------------------------------
+
+
+async def rng_boot(ctx: Context, m: Machine) -> rng.Boot:
+    """The boot line, then a shell with the probes loaded."""
+    line = await m.console.wait(rng.BOOT_LINE)
+    banner = await m.console.wait("Eshell")
+    await probes.load_test_modules(m, ctx.settings.test_modules, banner)
+    return rng.Boot.parse(line.text)
+
+
+def require_law(m: Machine, violations: list[str]) -> None:
+    if violations:
+        raise m.console.fail("; ".join(violations))
+
+
 @registry.scenario("rng-smoke", group=GROUP, timeout=1200, exclusive=True)
 async def rng_smoke(ctx: Context) -> None:
-    """Two boots: the RNG fingerprint and every sampled value must differ."""
-    patterns = {
-        "fingerprint": r"RNG\|source=\S+\|fp=([0-9a-f]+)",
-        "rand:bytes": r"RNG_BYTES\|(\S+)",
-        "make_ref": r"RNG_REF\|(\S+)",
-        "urandom": r"RNG_URANDOM\|(\S+)",
-    }
+    """Two boots: both are seeded by jitter, and every sampled value differs.
+    The guest prints digests, so no random byte reaches the console."""
     samples: list[dict[str, str]] = []
     for boot in (1, 2):
         async with ctx.step(f"boot {boot}"), ctx.boot("test-image") as m, asyncio.timeout(450):
-            await m.console.wait(r"RNG\|source=")
-            banner = await m.console.wait("Eshell")
-            await probes.load_test_modules(m, ctx.settings.test_modules, banner)
-            await probes.call(m, "chryso_rng:sample().", r"RNG_URANDOM\|")
-            text = m.console.text().decode("utf-8", "replace")
-            samples.append({k: re.findall(p, text)[-1] for k, p in patterns.items()})
+            line = await rng_boot(ctx, m)
+            await probes.run_probe(
+                m,
+                "chryso_rng:device(boot).",
+                "RNG_DEV.BOOT",
+                ("short_read", "size", "magic", "second_read", "open_write"),
+            )
+            status = await probes.run(m, "chryso_rng:status(boot).", "RNG_STATUS.BOOT")
+            (seen,) = probes.records(status, "status")
+            require_law(m, rng.clean_boot(line, rng.Status.of(seen)))
+            sampled = await probes.run(m, "chryso_rng:sample(boot).", "RNG_SAMPLE.BOOT")
+            (sample,) = probes.records(sampled, "sample")
+            samples.append(dict(sample.fields))
     first, second = samples
-    if same := [k for k in patterns if first[k] == second[k]]:
-        raise AssertionError(f"identical across boots: {same} ({first})")
+    if set(first) != {"rand", "ref", "urandom"}:
+        raise AssertionError(f"unexpected samples: {sorted(first)}")
+    if same := [k for k in first if first[k] == second[k]]:
+        raise AssertionError(f"identical across boots: {same}")
+
+
+async def run_rng_degraded(ctx: Context, m: Machine) -> None:
+    boot = await rng_boot(ctx, m)
+    # Twice what a degraded key may give, so exactly one reseed falls due. The
+    # healthy key it brings lasts 1 MiB.
+    result = await probes.run(m, f"chryso_rng:drain(key, {2 * rng.RETRY}).", "RNG_DRAIN.KEY")
+    (before,) = (rng.Status.of(f) for f in probes.records(result, "before"))
+    (drained,) = (int(f.get("total")) for f in probes.records(result, "drained"))
+    (after,) = (rng.Status.of(f) for f in probes.records(result, "later"))
+    require_law(m, rng.degraded_boot(boot, before))
+    require_law(m, rng.recovered(before, after, drained))
+
+
+@registry.scenario("rng-degraded-smoke", group=GROUP, timeout=600)
+async def rng_degraded(ctx: Context) -> None:
+    """The first jitter report fails its health tests. The system boots degraded
+    and says so, and the next reseed makes it healthy."""
+    async with ctx.boot("rng-recover-image") as m, asyncio.timeout(450):
+        await run_rng_degraded(ctx, m)
+
+
+@registry.scenario("rng-degraded-negative", group="isolated", timeout=600)
+async def rng_degraded_negative(ctx: Context) -> None:
+    """rng-degraded-smoke on the image whose first report skips the health tests
+    must fail because the boot claims to be healthy."""
+    got = "passed"
+    async with ctx.boot("rng-unchecked-image") as m, asyncio.timeout(450):
+        try:
+            await run_rng_degraded(ctx, m)
+        except ScenarioFailure as failure:
+            got = str(failure).split("\n", 1)[0]
+    ctx.record("rng-degraded-negative", got=got)
+    if re.search(r"boot line is Boot\(quality='healthy'", got) is None:
+        raise ScenarioFailure(f"did not fail as predicted: {got}")
+
+
+@registry.scenario("rng-empty-smoke", group=GROUP, timeout=600)
+async def rng_empty(ctx: Context) -> None:
+    """With no entropy from any source ERTS never starts. Each incarnation asks
+    Root for a restart, and Root gives up when the budget is spent."""
+    beam = ctx.abi.beam
+    async with ctx.boot("rng-empty-image", failures=(MON_FAULT,)) as m, asyncio.timeout(450):
+        await m.console.wait(r"RNG\|quality=unseeded\|source=none\|")
+        await m.console.wait(r"BEAM\|lifecycle\|FATAL\|stage=rng\|status=entropy\|code=40")
+        await m.console.wait(rf"ROOT\|exit\|child={beam}\|cause=exit\|code=40")
+        await m.console.wait(rf"ROOT\|restart\|child={beam}\|count=1")
+        await m.console.wait(rf"ROOT\|giveup\|child={beam}\|")
+        probes.require_absent(m, "Handing off to ERTS core loop", "ERTS ran with no entropy")
+        probes.require_absent(m, "quality=(?:degraded|healthy)", "an empty source seeded the key")

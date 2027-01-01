@@ -83,6 +83,7 @@ const magics = [_]Magic{
     .{ .name = "erts_args", .bytes = "ERTSARG1", .value = abi.magic.erts_args },
     .{ .name = "pool_command", .bytes = "CHRYPOC1", .value = abi.magic.pool_command },
     .{ .name = "pool_reply", .bytes = "CHRYPOR1", .value = abi.magic.pool_reply },
+    .{ .name = "rng", .bytes = "CHRYRNG1", .value = abi.magic.rng },
 };
 
 fn shortName(comptime T: type) []const u8 {
@@ -182,6 +183,7 @@ const records = [_]Record{
     describeRecord(abi.PoolEmptyBody),
     describeRecord(abi.PoolCommitBody),
     describeRecord(abi.PoolAckBody),
+    describeRecord(abi.RngStatus),
 };
 
 const enums = [_]Enum{
@@ -201,6 +203,9 @@ const enums = [_]Enum{
     describeEnum(abi.SlotEvent, false),
     describeEnum(abi.AbiReject, false),
     describeEnum(abi.ArenaCall, true),
+    describeEnum(abi.RngQuality, true),
+    describeEnum(abi.RngSource, true),
+    describeEnum(abi.RngHealth, true),
     describeEnum(abi.ErtsFlag, true),
     describeEnum(abi.SlotDesired, true),
     describeEnum(abi.WorkerPhase, true),
@@ -459,8 +464,8 @@ pub fn validate(diagnostic: *abi.Diagnostic) !void {
 }
 
 test "reflection describes pinned bank and journal geometry" {
-    try std.testing.expectEqual(@as(usize, 12), description.magics.len);
-    try std.testing.expectEqual(@as(usize, 24), description.records.len);
+    try std.testing.expectEqual(@as(usize, 13), description.magics.len);
+    try std.testing.expectEqual(@as(usize, 25), description.records.len);
     try std.testing.expectEqual(@as(usize, 2016), description.records[5].size);
     try std.testing.expectEqual(@as(usize, 20), description.records[5].fields[4].offset);
     try std.testing.expectEqual(@as(usize, 4096), description.records[15].size);

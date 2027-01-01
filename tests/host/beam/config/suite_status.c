@@ -26,6 +26,7 @@ static const runtime_status_t all_statuses[] = {
     RUNTIME_STATUS_PAYLOAD_SPAWN,
     RUNTIME_STATUS_PROBE_SPAWN,
     RUNTIME_STATUS_THREAD_PROBE,
+    RUNTIME_STATUS_ENTROPY,
 };
 static constexpr size_t status_count =
     sizeof(all_statuses) / sizeof(all_statuses[0]);

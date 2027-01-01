@@ -63,7 +63,9 @@ typedef uintptr_t mem_ptr_t;
   ((((u32_t)(x)) >> 24) | (((x) & 0xFF0000) >> 8) | (((x) & 0xFF00) << 8) |    \
    (((x) & 0xFF) << 24))
 
-#define LWIP_RAND rand
+/* The DRBG (runtime_network.c), so ports and DNS ids cannot be guessed. */
+u32_t runtime_lwip_rand(void);
+#define LWIP_RAND runtime_lwip_rand
 
 /* Plaform specific diagnostic output */
 #define LWIP_PLATFORM_DIAG(x)                                                  \

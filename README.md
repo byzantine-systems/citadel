@@ -172,7 +172,7 @@ BEAM|snapshot|survivor|vaddr=0x00000000006e5108|len=8
 BEAM|snapshot|survivor|vaddr=0x00000000006ea7d0|len=8
 BEAM|snapshot|survivor|vaddr=0x0000000001efd2b0|len=16
 BEAM|snapshot|survivor|vaddr=0x0000000001efd318|len=16
-RNG|source=jitter|fp=52c41b59
+RNG|quality=healthy|source=jitter|health=ok
 FAT filesystem mounted via fs_server.
 Citadel: beam_server up on the LionsOS reference stack.
 monotonic clock via sDDF timer: 1.123627312 s

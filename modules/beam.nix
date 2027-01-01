@@ -431,6 +431,23 @@
           '';
         });
 
+        # The paths build/options.zig requires, one entry per -D flag, for a bare
+        # `zig build` in the dev shell. beam-zig passes each flag itself.
+        zig-inputs = pkgs.linkFarm "chrysopolis-zig-inputs" {
+          board-dir = chryso.boardDir;
+          sddf = "${config.packages.lionsos-src}/dep/sddf";
+          libmicrokitco-src = inputs.libmicrokitco;
+          lions-libc = config.packages.lions-stack;
+          "libc-dir/liblionsc.a" = "${config.packages.lions-stack}/lib/libc.a";
+          lionsos-src = config.packages.lionsos-src;
+        };
+
+        # The pinned BearSSL tree itself, for the DRBG host suite.
+        bearssl-src = pkgs.runCommand "chrysopolis-bearssl-src" { } ''
+          cp -rL ${beamZigDeps}/N-V-* $out
+          test -f $out/inc/bearssl_rand.h
+        '';
+
         runtime-host-tests = pkgs.stdenvNoCC.mkDerivation {
           name = "chrysopolis-runtime-host-tests";
           abiFresh = config.checks.abi-stale;
@@ -458,6 +475,7 @@
               ../src/lib/abi/worker_status_reader.h
               ../src/lib/abi/identity_writer.c
               ../src/lib/abi/identity_writer.h
+              ../src/lib/entropy
               ../src/lib/journal
               ../src/lib/measure
               abiGeneratorFiles
@@ -473,14 +491,19 @@
             cd tests/host
             # The pinned LionsOS tree, for the suites over its pure FAT headers,
             # libhegel with the glibc whose loader runs the Hegel suites, and the
-            # Quint spec's corpus for the replay. A suite whose input is missing
-            # is skipped, so the replay must be seen to run in both variants.
+            # Quint specs' corpora for the replays, and the pinned BearSSL. A
+            # suite whose input is missing is skipped, so these must be seen to
+            # run in both variants.
             set -o pipefail
             zig build test --summary all -Dlionsos-src=${config.packages.lionsos-src} \
               -Dhegel=${config.packages.libhegel} -Dglibc=${pkgs.glibc} \
-              -Dquint-traces=${config.packages.quint-root-lines} 2>&1 | tee $TMPDIR/summary
-            grep -q 'run exe suite_root_quint_debug' $TMPDIR/summary
-            grep -q 'run exe suite_root_quint_release' $TMPDIR/summary
+              -Dquint-traces=${config.packages.quint-root-lines} \
+              -Dquint-rng-traces=${config.packages.quint-rng-lines} \
+              -Dbearssl-src=${config.packages.bearssl-src} 2>&1 | tee $TMPDIR/summary
+            for suite in root_quint rng_quint rng_drbg; do
+              grep -q "run exe suite_''${suite}_debug" $TMPDIR/summary
+              grep -q "run exe suite_''${suite}_release" $TMPDIR/summary
+            done
             touch $out
             runHook postBuild
           '';

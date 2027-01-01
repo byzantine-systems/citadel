@@ -145,11 +145,17 @@
       "the clock cost fixture is in beam_test.elf and in no shipped beam_server.elf or worker.elf"
     ]
   },
+  "rng-fixture-absent": {
+    "kind": "generated-artifact",
+    "protects": [
+      "the injected entropy providers are in beam_test.elf and in no shipped beam_server.elf or worker.elf"
+    ]
+  },
   "test-only-patches": {
     "kind": "pure",
     "protects": [
       "ERTS flags and the arena zero fixture patch only beam_test.elf images, never a production image",
-      "the clock fixture patches only beam_test.elf images, on any profile",
+      "the clock fixture and the entropy providers patch only beam_test.elf images, on any profile",
       "each measurement arm changes exactly one ERTS flag",
       "an image names its topology only by profile: an unknown profile, an old topology argument and a test Root outside the restart profile are refused"
     ]
@@ -201,7 +207,9 @@
       "beam_server restarts with fresh writable state",
       "the Erlang shell becomes ready after each restart",
       "RNG initialization succeeds",
-      "RNG fingerprints, rand bytes, references, and urandom bytes differ across boots",
+      "digests of rand bytes, references and urandom bytes differ across boots, and no random byte is printed",
+      "a jitter report that fails its health tests boots degraded, and one reseed makes it healthy",
+      "with no entropy ERTS never starts and Root gives up within its budget",
       "every boot-group scenario runs in one derivation, concurrently except rng-smoke",
       "a framed probe run is accepted whole and a planted CRC change is refused as damaged"
     ],
@@ -224,10 +232,10 @@
       "ROOT|restart|child=5|count=1",
       "BEAM|boot|generation=2|bss-counter=1",
       "BEAM_MARK_AFTER|absent",
-      "RNG|source=",
-      "RNG_BYTES|",
-      "RNG_REF|",
-      "RNG_URANDOM|",
+      "RNG|quality=healthy|source=jitter|health=ok",
+      "RNG|quality=degraded|source=fallback|health=stuck",
+      "BEAM|lifecycle|FATAL|stage=rng|status=entropy|code=40",
+      "@@CHRYSO|RNG_SAMPLE.BOOT",
       "@@CHRYSO|FCHECK.CONTROL"
     ],
     "forbidden_markers": [
@@ -478,6 +486,14 @@
     "protects": [
       "every module of the fleet spec typechecks and every run test passes, among them convergence after a random walk and the crash interleavings",
       "the one-slot, follow, budget, poison, adoption, gate and stale-tell laws show no counterexample over 10000 sampled walks of 100 steps while every witness is reached",
+      "each law kills its planted defect in a copy of the spec"
+    ]
+  },
+  "quint-rng-spec": {
+    "kind": "pure",
+    "protects": [
+      "every module of the RNG spec typechecks and every run test passes",
+      "the seeding, quality, reseed bound and request laws show no counterexample over the sampled walks while every witness is reached",
       "each law kills its planted defect in a copy of the spec"
     ]
   },

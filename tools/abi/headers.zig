@@ -8,4 +8,5 @@ pub const names = [_][]const u8{
     "system_abi.h",
     "beam_memory.h",
     "pool_control.h",
+    "beam_random.h",
 };

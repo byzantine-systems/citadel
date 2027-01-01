@@ -64,8 +64,7 @@ long runtime_sys_clock_nanosleep(va_list ap) {
    * deadline back first. Unshifted it is ~56 years away and the sleep never
    * returns. Relative sleeps and monotonic deadlines pass through. */
   if (absolute && clockid == CLOCK_REALTIME) {
-    reqns = runtime_realtime_to_monotonic_ns(
-        reqns, RNG_REALTIME_BASE_EPOCH + rng_realtime_offset_sec);
+    reqns = runtime_realtime_to_monotonic_ns(reqns, rng_realtime_base_sec());
   }
   const uint64_t target =
       absolute ? reqns : runtime_deadline_after(sddf_timer_time_now(ch), reqns);
@@ -104,7 +103,7 @@ long runtime_sys_clock_gettime(va_list ap) {
   const clockid_t clk_id = (clockid_t)runtime_sys_arg_int(va_arg(ap, long));
   struct timespec *tp = runtime_sys_arg_pointer(va_arg(ap, long));
   if (clk_id == CLOCK_REALTIME && tp != nullptr) {
-    tp->tv_sec += (time_t)(RNG_REALTIME_BASE_EPOCH + rng_realtime_offset_sec);
+    tp->tv_sec += (time_t)rng_realtime_base_sec();
   }
   return ret;
 }

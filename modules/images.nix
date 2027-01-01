@@ -309,6 +309,11 @@
           # (src/pd/test_support/clock_fixture.c) by patching its magic. Any
           # profile: the timer PPC it times is in every topology.
           clockFixture ? false,
+          # The beam_test-only entropy providers (src/pd/test_support/rng_fixture.c):
+          # "recover" fails the first jitter report, "empty" gives no bytes from
+          # any source, "unchecked" is recover without the health tests. null
+          # leaves the real providers.
+          rngFixture ? null,
           # Stage this worker.elf in place of beam-zig's, for the negative
           # control built without the worker's slot check. null stages the
           # shipped one.
@@ -323,6 +328,9 @@
         assert pkgs.lib.assertMsg (
           clockFixture -> pkgs.lib.hasSuffix "/beam_test.elf" beamElf
         ) "${imgName}: clockFixture is for test images (beam_test.elf) only";
+        assert pkgs.lib.assertMsg (
+          rngFixture != null -> pkgs.lib.hasSuffix "/beam_test.elf" beamElf
+        ) "${imgName}: rngFixture is for test images (beam_test.elf) only";
         assert pkgs.lib.assertMsg (
           (ertsArgs != null || arenaFixture != null) -> pkgs.lib.hasSuffix "/beam_test.elf" beamElf
         ) "${imgName}: ertsArgs and arenaFixture are for test images (beam_test.elf) only";
@@ -343,6 +351,7 @@
             command = commandFixture;
             pool = poolFixture;
             clock = clockFixture;
+            rng = rngFixture;
             arena = arenaFixture;
             orch_boot =
               if orchBoot == null then
@@ -738,6 +747,19 @@
             owner = "fixture:clock";
             section = ".clock_fixture_config";
             magic = "0x3158464b434f4c43";
+          })}
+          # "RNGRECOV", "RNGEMPTY" or "RNGNOCHK" little-endian. The section
+          # exists only in beam_test.elf.
+          ${pkgs.lib.optionalString (rngFixture != null) (patchFixture {
+            owner = "fixture:rng";
+            section = ".rng_fixture_config";
+            magic =
+              {
+                recover = "0x564f434552474e52";
+                empty = "0x5954504d45474e52";
+                unchecked = "0x4b48434f4e474e52";
+              }
+              .${rngFixture};
           })}
           ${pkgs.lib.optionalString (orchBoot != null) (patchOrchBoot orchBoot)}
           ${pkgs.lib.optionalString (ertsArgs != null) (patchErtsArgs ertsArgs)}
@@ -1298,6 +1320,24 @@
           clockFixture = true;
         };
 
+        # The entropy failures, one image each. rng-unchecked-image is the
+        # negative control, whose bad first report claims to be healthy.
+        rng-recover-image = mkSel4Image {
+          imgName = "sel4-beam-rng-recover-image";
+          beamElf = "${config.packages.beam-zig}/bin/beam_test.elf";
+          rngFixture = "recover";
+        };
+        rng-empty-image = mkSel4Image {
+          imgName = "sel4-beam-rng-empty-image";
+          beamElf = "${config.packages.beam-zig}/bin/beam_test.elf";
+          rngFixture = "empty";
+        };
+        rng-unchecked-image = mkSel4Image {
+          imgName = "sel4-beam-rng-unchecked-image";
+          beamElf = "${config.packages.beam-zig}/bin/beam_test.elf";
+          rngFixture = "unchecked";
+        };
+
         # The arena measurement. arena-zero-image runs the zero fixture, which
         # asks whether calloc hands a warm incarnation dirty memory.
         # The two arms add one allocator flag each to the default topology:
@@ -1471,6 +1511,17 @@
           beamElf = production;
           clockFixture = true;
         };
+        # So are the entropy providers.
+        assert refused {
+          beamElf = production;
+          rngFixture = "recover";
+        };
+        assert builtins.isString
+          (mkSel4Image {
+            imgName = "control-rng";
+            beamElf = testElf;
+            rngFixture = "recover";
+          }).drvPath;
         assert builtins.isString
           (mkSel4Image {
             imgName = "control-clock";

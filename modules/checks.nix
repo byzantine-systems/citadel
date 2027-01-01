@@ -748,6 +748,25 @@
           touch $out
         '';
 
+        # The entropy providers of rng_fixture.c are in beam_test.elf and in no
+        # shipped ELF, so no production image can be given a chosen seed.
+        rng-fixture-absent = pkgs.runCommand "chrysopolis-rng-fixture-absent" { } ''
+          nm=${chryso.llvm.libllvm}/bin/llvm-nm
+          for symbol in rng_fixture_config rng_fixture_provider; do
+            $nm --defined-only ${config.packages.beam-zig}/bin/beam_test.elf | grep " $symbol\$" >/dev/null ||
+              { echo "rng-fixture-absent: beam_test.elf has no $symbol" >&2; exit 1; }
+          done
+          for elf in ${config.packages.beam-zig}/bin/beam_server.elf ${config.packages.beam-zig}/bin/worker.elf; do
+            # Defined symbols only: every beam_server carries rng.c's weak,
+            # undefined reference to rng_fixture_provider.
+            if $nm --defined-only "$elf" | grep -E ' (rng_fixture_config|rng_fixture_provider)$' >/dev/null; then
+              echo "rng-fixture-absent: $elf carries the entropy fixture" >&2
+              exit 1
+            fi
+          done
+          touch $out
+        '';
+
         # The worker negative controls stay out of every shipped worker.elf:
         # each flavour's marker is in its own worker and in no other build's.
         pool-nc-absent = pkgs.runCommand "chrysopolis-pool-nc-absent" { } ''

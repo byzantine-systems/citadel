@@ -28,6 +28,8 @@ typedef enum {
   RUNTIME_STATUS_PAYLOAD_SPAWN = 37,
   RUNTIME_STATUS_PROBE_SPAWN = 38,
   RUNTIME_STATUS_THREAD_PROBE = 39,
+  /* No entropy source gave a seed. A restart collects again. */
+  RUNTIME_STATUS_ENTROPY = 40,
 } runtime_status_t;
 
 /* True for a configuration failure. A restart re-runs the same image over the

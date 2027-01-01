@@ -141,6 +141,8 @@ const beam_include_dirs = [_][]const u8{
     "src/lib/abi",
     // The journal behind PUBLISH_REQUEST.
     "src/lib/journal",
+    // The entropy provider type and health tests, shared with the RNG fixture.
+    "src/lib/entropy",
 };
 
 // Build + install one sDDF component PD: its sources, the shared sDDF includes,
@@ -260,7 +262,7 @@ fn addLwipIncludes(
 ) void {
     // sDDF headers WITHOUT include/sddf/util/custom_libc: the lwIP stack + tcp.c
     // link against musl (lions_libc), so the standard headers must resolve to
-    // musl's (custom_libc's stdlib.h lacks rand, which lwIP's LWIP_RAND needs).
+    // musl's.
     mod.addIncludePath(target_cfg.sddfPath(b, sddf, "include"));
     mod.addIncludePath(target_cfg.sddfPath(b, sddf, "include/microkit")); // os/sddf.h
     mod.addIncludePath(libmicrokit_include); // microkit.h
@@ -730,7 +732,10 @@ pub fn build(b: *std.Build) void {
             "compat/pthread/runtime_pthread_locks.c",
             "compat/pthread/runtime_pthread_cond.c",
             "security/rng.c",
-            "security/rng_select.c",
+            "security/rng_dev.c",
+            "security/rng_drbg.c",
+            "security/rng_state.c",
+            "security/rng_status.c",
             "restart/restart.c",
             "restart/beam_snapshot_codec.c",
         },
@@ -744,6 +749,8 @@ pub fn build(b: *std.Build) void {
     // fixture and tests/host, back /dev/chrysopool's request ops.
     glue.root_module.addCSourceFile(.{ .file = b.path("src/lib/abi/identity_writer.c"), .flags = glue_flags });
     glue.root_module.addCSourceFile(.{ .file = b.path("src/lib/journal/journal.c"), .flags = glue_flags });
+    // The jitter health tests, shared with the RNG fixture and tests/host.
+    glue.root_module.addCSourceFile(.{ .file = b.path("src/lib/entropy/rng_health.c"), .flags = glue_flags });
 
     if (diagnostic) {
         glue.root_module.addCSourceFile(.{
@@ -786,7 +793,7 @@ pub fn build(b: *std.Build) void {
     // lwip/pbuf.h -> lwipopts.h + arch/cc.h from our vendored lwip_include.
     glue.root_module.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/network/ipstacks/lwip/src/include", .{sddf}) });
     glue.root_module.addIncludePath(b.path("src/pd/beam/io/network/lwip_include"));
-    // <bearssl.h> for rng.c's HMAC-DRBG calls.
+    // <bearssl_rand.h> for rng_drbg.c's HMAC-DRBG calls.
     glue.root_module.addSystemIncludePath(bearssl_dep.path("inc"));
 
     // Prebuilt archives are linked lazily (pulled on demand), the way the
@@ -847,6 +854,9 @@ pub fn build(b: *std.Build) void {
         beam_test.root_module.addCSourceFile(.{ .file = b.path("src/pd/test_support/clock_fixture.c"), .flags = first_party_flags });
         beam_test.root_module.addCSourceFile(.{ .file = b.path("src/lib/measure/measure.c"), .flags = first_party_flags });
         beam_test.root_module.addIncludePath(b.path("src/lib/measure"));
+        // Injected entropy providers, in beam_test.elf only.
+        beam_test.root_module.addCSourceFile(.{ .file = b.path("src/pd/test_support/rng_fixture.c"), .flags = first_party_flags });
+        beam_test.root_module.addIncludePath(b.path("src/lib/entropy"));
         // The pool fixture's identity writer and journal come from the glue.
         beam_test.root_module.addIncludePath(b.path("src/lib/abi"));
         beam_test.root_module.addIncludePath(b.path("src/lib/journal"));

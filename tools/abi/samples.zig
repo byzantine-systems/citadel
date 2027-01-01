@@ -53,6 +53,10 @@ pub fn arenaStatus() abi.ArenaStatus {
     return .{ .magic = abi.magic.arena, .version = abi.abi_version, .last_refused_call = @intFromEnum(abi.ArenaCall.mmap), .last_refused_errno = 12, .seq = 9, .arena_base = 0x4000_0000, .arena_size = 0x2000_0000, .calls = .{ 3, 4, 1, 1 }, .refused = 1, .fixed = 1, .fixed_relocated = 1, .mapped_bytes = 0x1_0000, .unmapped_bytes = 0x1000, .brk_high = 0x4001_0000, .map_low = 0x5fff_0000, .last_refused_len = 0x4000_0000, .mapped_pages = 16, .incarnation = 2, .relocated_pages = 1, .map_start = 0x6000_0000, .map_top = 0x5fff_0000, .live_pages = 15, .hole_pages = 1, .none_pages = 4, .zeroed_pages = 12 };
 }
 
+pub fn rngStatus() abi.RngStatus {
+    return .{ .magic = abi.magic.rng, .version = abi.abi_version, .quality = @intFromEnum(abi.RngQuality.degraded), .source = @intFromEnum(abi.RngSource.fallback), .health = @intFromEnum(abi.RngHealth.periodic), .incarnation = 2, .reports = .{ 1, 0, 3, 0, 0 }, .requests = 5, .bytes = 40, .until_reseed = 0xb000 };
+}
+
 pub fn poolCommand() abi.PoolCommand {
     return .{ .magic = abi.magic.pool_command, .version = abi.abi_version, .op = @intFromEnum(abi.PoolOp.bump_round), .slot = 3, .generation = 7 };
 }
@@ -160,6 +164,7 @@ pub fn image(allocator: std.mem.Allocator, checker: []const u8) error{ OutOfMemo
     if (eql(u8, checker, "ctl_command")) return allocator.dupe(u8, std.mem.asBytes(&ctlCommand()));
     if (eql(u8, checker, "ctl_reply")) return allocator.dupe(u8, std.mem.asBytes(&ctlReply()));
     if (eql(u8, checker, "arena_status")) return allocator.dupe(u8, std.mem.asBytes(&arenaStatus()));
+    if (eql(u8, checker, "rng_status")) return allocator.dupe(u8, std.mem.asBytes(&rngStatus()));
     if (eql(u8, checker, "erts_args")) return allocator.dupe(u8, std.mem.asBytes(&ertsArgs()));
     if (eql(u8, checker, "pool_command")) return allocator.dupe(u8, std.mem.asBytes(&poolCommand()));
     if (eql(u8, checker, "pool_reply")) return allocator.dupe(u8, std.mem.asBytes(&poolReply()));

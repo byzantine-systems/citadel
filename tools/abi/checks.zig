@@ -377,6 +377,15 @@ const arena_status_rules = [_]Rule{
 
 const erts_entries: Scope = .{ .rows = rowsOf(abi.ErtsArgs, "entries") };
 
+const rng_status_rules = [_]Rule{
+    rule(.magic, .whole, .{ .magic = .{ .int = int(abi.RngStatus, "magic"), .value = abi.magic.rng } }),
+    rule(.version, .whole, .{ .version = .{ .int = int(abi.RngStatus, "version"), .value = abi.abi_version } }),
+    rule(.reserved, .whole, .{ .zero = span(abi.RngStatus, "reserved") }),
+    rule(.unknown_kind, .whole, .{ .member = .{ .int = int(abi.RngStatus, "quality"), .enumeration = "RngQuality", .reject_zero = false } }),
+    rule(.unknown_kind, .whole, .{ .member = .{ .int = int(abi.RngStatus, "source"), .enumeration = "RngSource", .reject_zero = false } }),
+    rule(.unknown_kind, .whole, .{ .member = .{ .int = int(abi.RngStatus, "health"), .enumeration = "RngHealth", .reject_zero = false } }),
+};
+
 const erts_args_rules = [_]Rule{
     rule(.magic, .whole, .{ .magic = .{ .int = int(abi.ErtsArgs, "magic"), .value = abi.magic.erts_args } }),
     rule(.version, .whole, .{ .version = .{ .int = int(abi.ErtsArgs, "version"), .value = abi.abi_version } }),
@@ -466,6 +475,7 @@ pub const checkers = [_]Checker{
     .{ .name = "request_journal", .record = "JournalPage", .size = @sizeOf(Journal), .rules = &request_journal_rules },
     .{ .name = "completion_journal", .record = "JournalPage", .size = @sizeOf(Journal), .rules = &completion_journal_rules },
     .{ .name = "arena_status", .record = "ArenaStatus", .size = @sizeOf(abi.ArenaStatus), .rules = &arena_status_rules },
+    .{ .name = "rng_status", .record = "RngStatus", .size = @sizeOf(abi.RngStatus), .rules = &rng_status_rules },
     .{ .name = "erts_args", .record = "ErtsArgs", .size = @sizeOf(abi.ErtsArgs), .rules = &erts_args_rules },
     .{ .name = "pool_command", .record = "PoolCommand", .size = @sizeOf(abi.PoolCommand), .rules = &pool_command_rules },
     .{ .name = "pool_reply", .record = "PoolReply", .size = @sizeOf(abi.PoolReply), .rules = &pool_reply_rules },
@@ -843,7 +853,7 @@ test "check tables are valid and cover every reserved span" {
     var diagnostic: abi.Diagnostic = .{};
     try validate(&diagnostic);
     try std.testing.expectEqualStrings("", diagnostic.path);
-    try std.testing.expectEqual(@as(usize, 17), checkers.len);
+    try std.testing.expectEqual(@as(usize, 18), checkers.len);
     try std.testing.expectEqual(@as(usize, 5048), status_events.window.base);
     try std.testing.expectEqual(@as(usize, 64), spec_bank.selected.base);
     try std.testing.expectEqual(@as(usize, 2016), spec_bank.selected.stride);

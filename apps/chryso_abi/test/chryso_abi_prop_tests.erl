@@ -20,6 +20,7 @@ records() ->
         {ctl_command, ?CHRYSO_CTL_COMMAND_SIZE},
         {ctl_reply, ?CHRYSO_CTL_REPLY_SIZE},
         {arena_status, ?CHRYSO_ARENA_STATUS_SIZE},
+        {rng_status, ?CHRYSO_RNG_STATUS_SIZE},
         {erts_args, ?CHRYSO_ERTS_ARGS_SIZE},
         {erts_arg, ?CHRYSO_ERTS_ARG_SIZE},
         {worker_identity_header, ?CHRYSO_WORKER_IDENTITY_HEADER_SIZE},

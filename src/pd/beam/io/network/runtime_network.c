@@ -11,8 +11,10 @@
  * handles and lets the virtualiser return descriptors already in flight.
  */
 #include "runtime_network.h"
+#include "rng.h"
 #include "runtime_config.h"
 #include "runtime_restart.h"
+#include "runtime_status.h"
 #include "runtime_timer.h"
 
 #include <libmicrokitco.h>
@@ -46,6 +48,17 @@ static bool dhcp_ready;
 static void netif_status_callback(char *ip_addr) {
   printf("SOCKET_SMOKE|DHCP: %s\n", ip_addr);
   dhcp_ready = true;
+}
+
+/* lwIP cannot handle a refusal, and a guessable number would hide one, so ask
+ * Root for a restart. Unreachable once rng_init has succeeded. */
+u32_t runtime_lwip_rand(void) {
+  u32_t value = 0;
+  const rng_grant grant = rng_fill(&value, sizeof value);
+  if (grant.result != rng_ok || grant.granted != sizeof value) {
+    beam_request_restart(RUNTIME_STATUS_ENTROPY);
+  }
+  return value;
 }
 
 void runtime_network_init(bool enabled) {

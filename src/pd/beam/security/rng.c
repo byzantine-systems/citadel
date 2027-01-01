@@ -1,33 +1,14 @@
 /*
- * Seeding + reseed glue around BearSSL's HMAC-DRBG (SHA-256). See rng.h for the
- * design rationale (portable software floor, pluggable reseed, no hand-rolled
- * crypto). The DRBG itself, instantiate, generate, reseed, and all the
- * conditioning, is BearSSL's br_hmac_drbg (NIST SP 800-90A). This file only
- * provides the entropy BearSSL cannot: AArch64 timing jitter, the health check,
- * and a documented fallback.
+ * The RNG's entropy sources and its one DRBG (rng.h). CNTPCT_EL0 deltas vary
+ * with cache and scheduling on silicon and on QEMU without -icount. A lockstep
+ * counter fails the health tests and boots degraded.
  *
- * Entropy quality note (documented per the acceptance criteria):
- *   - The seed comes from CNTPCT_EL0 timing jitter across a memory-perturbing
- *     loop. On real silicon and on any hypervisor that does NOT force
- *     deterministic time (QEMU without -icount, which is our config) the guest
- *     counter tracks host wall-clock time, so the deltas genuinely jitter with
- *     host scheduling and cache state. HMAC-DRBG conditions the raw samples
- *     (they are fed straight to br_hmac_drbg_init, which HMACs them), so no
- *     hand-rolled whitening is needed.
- *   - Under QEMU TCG with -icount, or on a board whose counter is lockstep, the
- *     jitter health check (distinct-delta count) fails and we fall back to a
- *     documented mix (build-time constant XOR initial counter XOR sDDF timer),
- *     marking the source "fallback" in the boot print. The fallback still
- *     varies per boot under normal QEMU because the counter/timer advance.
- *   - crypto:strong_rand_bytes is NOT backed by this: the crypto NIF is
- *     unlinked (micro-openssl.a = md5 only). That is a separate future issue
- *     (link libcrypto + ship the crypto app).
+ * crypto:strong_rand_bytes is not backed by this. The crypto NIF is unlinked.
  */
 #include "rng.h"
-#include "rng_select.h"
+#include "rng_status.h"
+#include "rng_wipe.h"
 #include "runtime_config.h"
-
-#include <bearssl.h>
 
 #include <sddf/timer/client.h>
 #include <sddf/timer/config.h>
@@ -37,136 +18,125 @@
 #include <stdlib.h>
 #include <string.h>
 
-uint32_t rng_realtime_offset_sec = 0;
+/* Up to 15 minutes, enough to separate boots without a visibly wrong clock. */
+static constexpr uint32_t realtime_offset_span_sec = 900;
 
-/* The one DRBG instance for this PD. br_hmac_drbg is a plain struct (no heap),
- * safe as a file-static. */
-static br_hmac_drbg_context g_drbg;
-static int g_drbg_ready;
+/* .bss, which a BEAM restart zeroes, so every incarnation starts unseeded. */
+static rng_drbg generator;
+static uint32_t realtime_offset_sec;
 
-void rng_fill(uint8_t *buf, size_t len) {
-  br_hmac_drbg_generate(&g_drbg, buf, len);
-}
+/* Test image only. Returns the provider to use in place of real. */
+extern const rng_provider *rng_fixture_provider(const rng_provider *real)
+    __attribute__((weak));
 
-void rng_reseed_from(const rng_provider_t *provider) {
-  if (!rng_reseed_applies(g_drbg_ready != 0, provider)) {
-    return;
-  }
-  uint8_t raw[64];
-  size_t n = provider->collect(raw, sizeof(raw));
-  if (n == 0) {
-    return; /* empty provider: skip this reseed round */
-  }
-  /* br_hmac_drbg_update ADDS entropy (it never replaces the pool), so folding
-   * in even low-quality bytes can only help, exactly the reseed semantics we
-   * want for the optional virtio-rng / RNDR providers. */
-  br_hmac_drbg_update(&g_drbg, raw, n);
-  memset(raw, 0, sizeof(raw));
-}
-
-/* ---- Built-in jitter entropy provider (CNTPCT_EL0) ---- */
-
+/* Without the isb the read may be early, and a delta miss the work. */
 static inline uint64_t read_cntpct(void) {
-  uint64_t v;
-  __asm__ volatile("mrs %0, cntpct_el0" : "=r"(v));
+  uint64_t v = 0;
+  __asm__ volatile("isb; mrs %0, cntpct_el0" : "=r"(v)::"memory");
   return v;
 }
 
-/* The FNV-1a 64-bit prime, also mixed into the fallback seed below. */
-#define FNV64_PRIME 0x100000001b3ull
-
-/* Volatile scratch the timing loop churns so successive CNTPCT reads bracket a
- * genuine, cache/scheduler-perturbed store rather than being trivially fused.
- */
+/* Churned between counter reads so each delta spans a load and a store.
+ * volatile keeps the accesses, which nothing else reads. */
 static volatile uint8_t jitter_scratch[64];
 
-static constexpr size_t jitter_samples = 1024;
-
-/*
- * Collect ~1024 CNTPCT_EL0 deltas, fold them into a 64-byte pool, and (on
- * passing the distinct-delta health check) emit up to len raw pool bytes.
- * Returns 0 on health-check failure so rng_init falls back to the documented
- * mix. No whitening here, HMAC-DRBG conditions whatever we hand it. The
- * counter reads and the scratch store live here; the folding and the health
- * rule are rng_select.c.
- */
-static size_t jitter_collect(uint8_t *buf, size_t len) {
-  rng_jitter_state state = {};
-  rng_jitter_init(&state, read_cntpct());
+static rng_sample jitter_collect(void *ctx, uint8_t *buf, size_t capacity) {
+  (void)ctx;
+  rng_health_state state = {};
+  rng_health_init(&state, read_cntpct());
 
   uint64_t prev = read_cntpct();
-  for (size_t i = 0; i < jitter_samples; i++) {
-    jitter_scratch[i & 63] ^= rng_jitter_scratch_byte(&state, i);
-    __asm__ volatile("" ::: "memory");
+  for (size_t i = 0; i < rng_health_samples; i++) {
+    jitter_scratch[i % sizeof jitter_scratch] ^=
+        rng_health_scratch_byte(&state);
     const uint64_t now = read_cntpct();
-    rng_jitter_absorb(&state, i, now - prev);
+    rng_health_absorb(&state, now - prev);
     prev = now;
   }
 
-  return rng_jitter_finish(&state, buf, len);
+  rng_sample sample = {};
+  sample.health = rng_health_finish(&state, buf, capacity, &sample.len);
+  return sample;
 }
 
-/* A fixed compile-time constant folded into the fallback seed. It is NOT the
- * source of per-boot variance (the counter/timer below are), it only ensures
- * the fallback never degenerates to an all-zero seed. Reproducible-build rules
- * (rightly) forbid __DATE__/__TIME__, so this is a plain literal. */
-#define RNG_FALLBACK_CONSTANT 0x9e3779b97f4a7c15ull
-
-/*
- * Documented fallback when jitter fails its health check: a build-time constant
- * XOR the initial CNTPCT reading XOR the sDDF monotonic timer. Under normal
- * QEMU the counter/timer still advance per boot, so the seed varies. Under
- * strict determinism it is at least defined rather than a fixed pattern.
- * Returns 32 bytes.
- */
-static size_t fallback_seed(uint8_t out[32]) {
-  uint64_t build = RNG_FALLBACK_CONSTANT;
-  uint64_t ctr = read_cntpct();
-  uint64_t t = sddf_timer_time_now(timer_config.driver_id);
-
-  uint64_t mix[4];
-  mix[0] = build ^ ctr;
-  mix[1] = build ^ t;
-  mix[2] = ctr ^ (t << 1) ^ (t >> 1);
-  mix[3] = (ctr * FNV64_PRIME) ^ t ^ build;
-  memcpy(out, mix, sizeof(mix));
-  memset(mix, 0, sizeof(mix));
-  return 32;
+/* The counter and the clock. They differ between boots, but an observer could
+ * guess them, so the quality is degraded. */
+static rng_sample fallback_collect(void *ctx, uint8_t *buf, size_t capacity) {
+  (void)ctx;
+  static constexpr uint64_t golden = UINT64_C(0x9e3779b97f4a7c15);
+  static constexpr uint64_t fnv_prime = UINT64_C(0x100000001b3);
+  const uint64_t counter = read_cntpct();
+  const uint64_t clock = sddf_timer_time_now(timer_config.driver_id);
+  uint64_t mix[] = {
+      golden ^ counter,
+      golden ^ clock,
+      counter ^ (clock << 1) ^ (clock >> 1),
+      (counter * fnv_prime) ^ clock ^ golden,
+  };
+  static_assert(sizeof mix == rng_min_seed);
+  if (capacity < sizeof mix) {
+    rng_wipe(mix, sizeof mix);
+    return (rng_sample){.health = rng_health_incomplete};
+  }
+  memcpy(buf, mix, sizeof mix);
+  rng_wipe(mix, sizeof mix);
+  return (rng_sample){.len = sizeof mix, .health = rng_health_ok};
 }
 
-static const rng_provider_t jitter_provider = {
-    .name = "jitter",
+static const rng_provider jitter_provider = {
+    .source = rng_source_jitter,
     .collect = jitter_collect,
 };
 
-void rng_init(void) {
-  uint8_t seed[64];
-  size_t seed_len = jitter_provider.collect(seed, sizeof(seed));
-  const rng_seed_source source = rng_select_seed(seed_len);
-  if (source == rng_seed_source_fallback) {
-    seed_len = fallback_seed(seed);
+static const rng_provider fallback_provider = {
+    .source = rng_source_fallback,
+    .collect = fallback_collect,
+};
+
+static const rng_provider *provider_for(const rng_provider *real) {
+  return rng_fixture_provider != nullptr ? rng_fixture_provider(real) : real;
+}
+
+rng_grant rng_fill(void *buf, size_t len) {
+  return rng_drbg_fill(&generator, provider_for(&jitter_provider), buf, len);
+}
+
+/* True when all of a request no longer than one grant was written. */
+static bool fill_all(void *buf, size_t len) {
+  const rng_grant grant = rng_fill(buf, len);
+  return grant.result == rng_ok && grant.granted == len;
+}
+
+bool rng_init(void) {
+  const rng_verdict jitter =
+      rng_drbg_reseed(&generator, provider_for(&jitter_provider));
+  /* Kept for the boot line, since the fallback's report replaces it. */
+  const rng_health_verdict health = generator.health;
+  if (jitter != rng_verdict_accepted) {
+    /* A refusal here leaves the generator unseeded, which the fills below
+     * report. */
+    (void)rng_drbg_reseed(&generator, provider_for(&fallback_provider));
   }
 
-  br_hmac_drbg_init(&g_drbg, &br_sha256_vtable, seed, seed_len);
-  g_drbg_ready = 1;
-  memset(seed, 0, sizeof(seed));
+  uint32_t draws[2] = {};
+  const bool seeded = fill_all(draws, sizeof draws);
+  if (seeded) {
+    /* For any remaining rand() caller in libc or vendored code. */
+    srand(draws[0]);
+    realtime_offset_sec = draws[1] % realtime_offset_span_sec;
+  }
+  rng_wipe(draws, sizeof draws);
 
-  /* Seed the libc PRNG so any stray rand() user is no longer boot-deterministic
-   * (LionsOS sys_getrandom's old rand() loop, and lwIP's LWIP_RAND). */
-  uint32_t srand_seed;
-  rng_fill((uint8_t *)&srand_seed, sizeof(srand_seed));
-  srand(srand_seed);
+  printf("RNG|quality=%s|source=%s|health=%s\n",
+         rng_quality_name(generator.state.quality),
+         rng_source_name(generator.state.source), rng_health_name(health));
+  return seeded;
+}
 
-  /* Per-boot wall-clock offset (see rng.h / runtime_sys_time.c). */
-  uint32_t off;
-  rng_fill((uint8_t *)&off, sizeof(off));
-  rng_realtime_offset_sec = rng_realtime_offset(off);
+void rng_observe(uint64_t incarnation, chryso_rng_status *out) {
+  rng_status_encode(&generator.state, generator.health, incarnation, out);
+}
 
-  /* One functional boot line the rng-smoke test keys off. The fingerprint is
-   * fresh DRBG output, so it differs across boots exactly when the seed does.
-   */
-  uint8_t fp[4];
-  rng_fill(fp, sizeof(fp));
-  printf("RNG|source=%s|fp=%02x%02x%02x%02x\n", rng_seed_source_name(source),
-         fp[0], fp[1], fp[2], fp[3]);
+uint64_t rng_realtime_base_sec(void) {
+  return rng_realtime_epoch_sec + realtime_offset_sec;
 }
